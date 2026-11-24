@@ -8,6 +8,7 @@ from pathlib import Path
 
 from rtpipeline.config_dependencies import (
     advance_dependency_past_unbound_outputs,
+    configured_roi_class_map_path,
     content_sha256,
     file_content_or_absent,
     materialize_stage_dependency,
@@ -657,7 +658,9 @@ _mr_params_path = (
     if RADIOMICS_PARAMS_MR
     else ROOT_DIR / "rtpipeline" / "radiomics_params_mr.yaml"
 )
-_roi_class_map_path = ROOT_DIR / "rtpipeline" / "roi_class_map_v1.yaml"
+# The map's content and hash enter the radiomics dependency below, and the stages
+# read the map from that dependency. The configured path itself is not bound.
+_roi_class_map_path = configured_roi_class_map_path(ROOT_DIR, RADIOMICS_CONFIG)
 _pet_params_paths = {
     "fdg": ROOT_DIR / "rtpipeline" / "radiomics_params_pet_fdg.yaml",
     "psma": ROOT_DIR / "rtpipeline" / "radiomics_params_pet_psma.yaml",
@@ -682,6 +685,7 @@ _radiomics_scientific_config = {
             "env_probe_timeout",
             "params_file",
             "mr_params_file",
+            "roi_class_map_file",
         },
     ),
     "use_cropped": bool(

@@ -346,6 +346,27 @@ def _parameter_key(
     return f"{arm}|{window_text}|large_roi={int(large_roi)}"
 
 
+def configured_roi_class_map_path(
+    root_dir: Path, radiomics_config: Optional[Mapping[str, Any]]
+) -> Path:
+    """Return the CT ROI class map file the workflow binds.
+
+    ``radiomics.roi_class_map_file`` names a governed map; without it the packaged
+    map is used. A relative path is resolved against the workflow root. A
+    configured file that does not exist is an error: the workflow never returns
+    to the packaged map on its own.
+    """
+    configured = (radiomics_config or {}).get("roi_class_map_file")
+    if configured is None or configured == "":
+        return Path(root_dir) / "rtpipeline" / "roi_class_map_v1.yaml"
+    if not isinstance(configured, (str, os.PathLike)):
+        raise ValueError("radiomics.roi_class_map_file must be a file path")
+    path = (Path(root_dir) / configured).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Configured CT ROI class map does not exist: {path}")
+    return path
+
+
 def radiomics_parameter_manifest(
     *,
     ct_params: Path,

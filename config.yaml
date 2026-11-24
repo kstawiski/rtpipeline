@@ -71,6 +71,10 @@ radiomics:
   sequential: false
   params_file: "rtpipeline/radiomics_params.yaml"
   mr_params_file: "rtpipeline/radiomics_params_mr.yaml"
+  # Optional governed CT ROI class map (same schema as rtpipeline/roi_class_map_v1.yaml).
+  # Unset: the packaged map. The map's content is bound into every CT radiomics and
+  # robustness result, so a different map recomputes them.
+  # roi_class_map_file: "/path/to/governed_roi_class_map.yaml"
   thread_limit: 4
   skip_rois:
     - body
