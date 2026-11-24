@@ -525,7 +525,9 @@ def rtstruct_roi_identities(path: Path) -> dict[str, tuple[str, str]]:
     identities: dict[str, tuple[str, str]] = {}
     for item in getattr(dataset, "StructureSetROISequence", []) or []:
         name = str(getattr(item, "ROIName", "") or "").strip()
-        roi_number = str(getattr(item, "ROINumber", "") or "").strip()
+        # ROI number 0 is a valid number; only an absent or empty one is blank.
+        raw_number = getattr(item, "ROINumber", None)
+        roi_number = "" if raw_number is None else str(raw_number).strip()
         if not name or not roi_number:
             raise ValueError(f"RTSTRUCT has a blank ROI name or number: {path}")
         if name in identities:

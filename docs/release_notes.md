@@ -23,6 +23,29 @@ below.
   sample or bin edge within 1e-9 Gy below a threshold is measured exactly as in
   3.0.6.
 
+### CT radiomics and robustness
+
+- An RTSTRUCT that contains an ROI numbered 0 keeps its DICOM identities. The ROI
+  number was tested for truth, so number 0 counted as missing, and every ROI of
+  that structure set received a content-hash mask identity and a name-hash ROI
+  identifier in the CT radiomics and robustness tables instead of the structure
+  set's SOP Instance UID and its ROI number. Feature values are unchanged. The same
+  test in the reading of a plan's target dose references is corrected.
+- Known behaviour, unchanged in this release: with the parallel CT radiomics
+  backend, which the workflow uses unless `radiomics.sequential` is set, a structure
+  set with ambiguous ROI names does not refuse the course. The ROIs with ambiguous
+  names are recorded as not extracted and the other ROIs are measured. The
+  sequential and Conda backends and the robustness stage refuse the whole course
+  (`RTSTRUCT_AMBIGUOUS_ROI_NAME`), as described for 3.0.5.
+- `radiomics.roi_class_map_file` names a governed CT ROI class map for a workflow
+  run. Until now the workflow always bound the packaged map, so a study with its own
+  adjudicated structure classes could not use them without a separate driver. The
+  map's version, hash and content are bound into the radiomics and robustness
+  configuration as before, each CT row records the map it was classified with, and a
+  changed map recomputes CT radiomics and robustness. A configured file that is
+  missing stops the workflow. Without the key the packaged map is used and results
+  are unchanged.
+
 ## 3.0.6 — 2026-11-21
 
 Cite this release by version and by the DOI archived for the `v3.0.6` tag (see

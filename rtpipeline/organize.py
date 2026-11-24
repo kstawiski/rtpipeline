@@ -3659,7 +3659,9 @@ def _declared_concurrent_doses(
                 raise ValueError("declared plan has no TARGET dose reference")
             targets.append([
                 (str(getattr(item, "DoseReferenceUID", "") or "").strip(),
-                 str(getattr(item, "ReferencedROINumber", "") or "").strip())
+                 # a reference to ROI number 0 is a reference, not a missing one
+                 "" if getattr(item, "ReferencedROINumber", None) is None
+                 else str(getattr(item, "ReferencedROINumber")).strip())
                 for item in references
             ])
         if len(ct_series) != 1:
