@@ -2163,6 +2163,22 @@ def _axial_roi_dvh(rtstruct, dose, roi_number, *, calculate_full_volume=True, co
     return weighted_plane_dvh(name, sampled_planes(composite_grid), dd, image, points)
 
 
+# A sample or bin edge this close below a Vx threshold counts as reaching it.
+# Interpolating a dose grid in floating point returns values a few units in the
+# last place away from the nominal dose: a uniform 20 Gy field sampled between
+# grid points gives 19.999999999999996 Gy. The tolerance is five orders above
+# that rounding error at clinical doses and below the dose resolution a DICOM
+# dose grid can store (about 2e-8 Gy for a 32-bit grid spanning 80 Gy).
+_VX_THRESHOLD_TOLERANCE_GY = 1e-9
+
+
+def _first_index_reaching(sorted_doses, thresholds):
+    """First position in ascending doses that reaches each Vx threshold."""
+    return np.searchsorted(sorted_doses,
+                           np.asarray(thresholds, dtype=float) - _VX_THRESHOLD_TOLERANCE_GY,
+                           side="left")
+
+
 def _sample_endpoint(doses, cumulative, target):
     # Target can equal an accumulated weight within floating-point summation error.
     meeting = cumulative >= target * (1. - 8*np.finfo(float).eps)
@@ -2203,7 +2219,7 @@ def _apply_sample_metrics(metrics, distribution, cumulative, rx_dose, *, collaps
     thresholds = [(f"V{x}Gy", float(x)) for x in range(1, 61)]
     if rx_dose:
         thresholds.extend((("V95%Rx", .95*rx_dose), ("V100%Rx", rx_dose)))
-    positions = np.searchsorted(doses, [threshold for _, threshold in thresholds], side="left")
+    positions = _first_index_reaching(doses, [threshold for _, threshold in thresholds])
     for (name, _), index in zip(thresholds, positions):
         # Every Vx threshold is positive. The zero-padded volume in a
         # full-ROI histogram belongs in the denominator alone.
@@ -2234,7 +2250,7 @@ def _compute_metrics(abs_dvh, rx_dose: Optional[float], dose_summary=None) -> Op
         edges = getattr(abs_dvh, "bins", None)
         if edges is None:
             return _get_volume_at_threshold(bins_abs, cum_abs, threshold)
-        index = np.searchsorted(edges[:-1], threshold, side="left")
+        index = int(_first_index_reaching(edges[:-1], threshold))
         return float(cum_abs[index]) if index < len(cum_abs) else 0.
 
     V_abs: Dict[str, float] = {}
