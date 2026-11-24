@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 3.0.7 — 2026-11-24
+
+Cite this release by version and by the DOI archived for the `v3.0.7` tag (see
+[citing](citing.md)). This release corrects the Vx volumes that 3.0.5 and 3.0.6
+report when a dose sample lies within floating-point rounding of a threshold. After
+upgrade, the workflow recomputes the DVH outputs, because the code that produces
+them has changed. Compared with 3.0.6, values change only for the ROIs described
+below.
+
+### DVH
+
+- A Vx volume (V1Gy to V60Gy, V95%Rx and V100%Rx) counts a dose sample, or a
+  histogram bin edge, that lies within 1e-9 Gy below the threshold as reaching it.
+  Since 3.0.5 the comparison was exact. Interpolating a dose grid in floating point
+  returns values a few units in the last place away from the nominal dose: a uniform
+  20 Gy field sampled between grid points gives 19.999999999999996 Gy, and 3.0.5 and
+  3.0.6 left such samples out of V20Gy. The tolerance is far above that rounding
+  error and below the dose resolution a DICOM dose grid can store. An ROI with no
+  sample or bin edge within 1e-9 Gy below a threshold is measured exactly as in
+  3.0.6.
+
 ## 3.0.6 — 2026-11-21
 
 Cite this release by version and by the DOI archived for the `v3.0.6` tag (see
