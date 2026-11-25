@@ -2221,6 +2221,10 @@ def main(argv: list[str] | None = None) -> int:
                 cfg.radiomics_params_file_mr = _resolve_radiomics_yaml_path(
                     radiomics_yaml.get("mr_params_file")
                 )
+            if radiomics_yaml.get("roi_class_map_file"):
+                cfg.radiomics_roi_class_map_file = _resolve_radiomics_yaml_path(
+                    radiomics_yaml.get("roi_class_map_file")
+                )
             if cfg.radiomics_min_voxels is None and radiomics_yaml.get("min_voxels") is not None:
                 cfg.radiomics_min_voxels = _coerce_radiomics_int(
                     radiomics_yaml.get("min_voxels"), "radiomics.min_voxels"
@@ -2486,6 +2490,18 @@ def main(argv: list[str] | None = None) -> int:
     stages = [stage for stage in default_order if stage in requested]
     if not stages:
         stages = default_order
+    if (
+        "radiomics" in stages
+        and getattr(cfg, "radiomics_roi_class_map_file", None) is not None
+        and not os.environ.get("RTPIPELINE_RADIOMICS_CONFIG_DEPENDENCY")
+    ):
+        # The workflow binds the governed map through its radiomics dependency
+        # record. Without that record this process would classify ROIs with the
+        # packaged map while the configuration names another one.
+        raise ConfigValidationError(
+            "radiomics.roi_class_map_file is set, but this stage was started without the "
+            "workflow's radiomics configuration dependency; run it through the workflow"
+        )
 
     manifest_path: Path | None = None
     if args.manifest:

@@ -43,8 +43,19 @@ below.
   map's version, hash and content are bound into the radiomics and robustness
   configuration as before, each CT row records the map it was classified with, and a
   changed map recomputes CT radiomics and robustness. A configured file that is
-  missing stops the workflow. Without the key the packaged map is used and results
-  are unchanged.
+  missing stops the workflow, and so does a map whose class windows differ from the
+  windows this release applies. Without the key the packaged map is used and results
+  are unchanged. A radiomics stage started outside the workflow with the key set is
+  refused, because only the workflow binds the map.
+- Known behaviour, unchanged in this release: robustness rows written by the
+  parallel path carry no class map version or hash of their own; the map is bound
+  by the radiomics configuration dependency and recorded on the nominal CT rows of
+  the same ROI. The sequential path's condition cache does not bind the map: after
+  changing the map, remove a course's `.robustness-progress` before a sequential
+  rerun (the course completion refuses stale rows otherwise).
+- `radiomics.task_timeout` and `segmentation.timeout` set the per-ROI extraction
+  limit and the TotalSegmentator limit from the workflow configuration. Both are
+  execution settings and do not invalidate results. The defaults are unchanged.
 
 ## 3.0.6 — 2026-11-21
 

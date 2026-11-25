@@ -22,15 +22,12 @@ PACKAGED = PACKAGE_DIR / "roi_class_map_v1.yaml"
 
 
 def _governed_map(tmp_path: Path) -> Path:
-    """A valid map that differs from the packaged one in version and in one class window."""
+    """A valid map that differs from the packaged one in version and in one name's class."""
     data = yaml.safe_load(PACKAGED.read_text(encoding="utf-8"))
     governed = copy.deepcopy(data)
     governed["map_version"] = "study-governed-map-v1"
-    windowed = [name for name, entry in governed["classes"].items()
-                if isinstance(entry, dict) and entry.get("primary_resegment_range_hu")]
-    assert windowed, "the packaged map has no class with a primary HU window"
-    low, high = governed["classes"][windowed[0]]["primary_resegment_range_hu"]
-    governed["classes"][windowed[0]]["primary_resegment_range_hu"] = [low, high + 1]
+    governed["manual_custom_crosswalk"]["Naciek testowy"] = {
+        "roi_class": "target", "adjudication_status": "approved_computation_only"}
     path = tmp_path / "governed_map.yaml"
     path.write_text(yaml.safe_dump(governed, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return path
@@ -74,9 +71,8 @@ def test_governed_map_reaches_the_stages_through_the_dependency(tmp_path, monkey
     governed_identity = governed_manifest["ct"]["roi_class_map"]
     assert governed_identity["version"] == "study-governed-map-v1"
     assert governed_identity["sha256"] != packaged_identity["sha256"]
-    # a class window of the governed map has its own configured parameter hash
-    assert set(governed_manifest["ct"]["configured_parameter_hashes"]) != set(
-        packaged_manifest["ct"]["configured_parameter_hashes"])
+    assert contract.classify_ct_roi("Manual", "Naciek testowy", map_path=governed).roi_class == "target"
+    assert contract.classify_ct_roi("Manual", "Naciek testowy").roi_class != "target"
 
     dependency = materialize_stage_dependency(
         tmp_path / "dependencies", "radiomics",
@@ -116,3 +112,62 @@ def test_workflow_takes_the_map_from_the_configuration_and_does_not_bind_its_pat
     assert 'ROOT_DIR / "rtpipeline" / "roi_class_map_v1.yaml"' not in snakefile
     ignored = snakefile.split("_radiomics_scientific_config = {", 1)[1].split("),", 1)[0]
     assert '"roi_class_map_file"' in ignored
+
+
+def _edited_map(tmp_path, edit):
+    data = yaml.safe_load(PACKAGED.read_text(encoding="utf-8"))
+    edit(data)
+    path = tmp_path / "edited_map.yaml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return path
+
+
+def test_a_map_declaring_a_window_the_release_does_not_apply_is_refused(tmp_path):
+    def widen(data):
+        windowed = [name for name, entry in data["classes"].items()
+                    if isinstance(entry, dict) and entry.get("primary_resegment_range_hu")]
+        assert windowed
+        low, high = data["classes"][windowed[0]]["primary_resegment_range_hu"]
+        data["classes"][windowed[0]]["primary_resegment_range_hu"] = [low, high - 350]
+    with pytest.raises(ValueError, match="does not apply"):
+        _manifest(_edited_map(tmp_path, widen))
+
+
+def test_a_map_whose_crosswalk_is_not_a_mapping_is_refused(tmp_path):
+    def empty_list(data):
+        data["manual_custom_crosswalk"] = []
+    with pytest.raises(ValueError, match="must be a mapping"):
+        _manifest(_edited_map(tmp_path, empty_list))
+
+
+def test_the_packaged_map_passes_the_load_checks():
+    data, _ = contract.load_roi_class_map(str(PACKAGED))
+    assert data["map_version"]
+
+
+def test_standalone_radiomics_stage_with_a_governed_map_is_refused(tmp_path, monkeypatch):
+    from rtpipeline import cli
+
+    governed = _governed_map(tmp_path)
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump({"radiomics": {"roi_class_map_file": str(governed)}}), encoding="utf-8")
+    (tmp_path / "in").mkdir()
+    monkeypatch.setenv("RTPIPELINE_CONFIGFILE", str(config))
+    monkeypatch.delenv("RTPIPELINE_RADIOMICS_CONFIG_DEPENDENCY", raising=False)
+    argv = ["--dicom-root", str(tmp_path / "in"), "--outdir", str(tmp_path / "out"),
+            "--logs", str(tmp_path / "logs"), "--stage", "radiomics"]
+    with pytest.raises((cli.ConfigValidationError, SystemExit)) as caught:
+        cli.main(argv)
+    assert "roi_class_map_file" in str(caught.value) or isinstance(caught.value, SystemExit)
+
+
+def test_time_limits_are_workflow_settings_outside_the_bound_configuration():
+    snakefile = (ROOT / "Snakefile").read_text(encoding="utf-8")
+    assert 'RADIOMICS_TASK_TIMEOUT = _coerce_positive_int(RADIOMICS_CONFIG.get("task_timeout"))' in snakefile
+    assert '--radiomics-task-timeout {RADIOMICS_TASK_TIMEOUT}' in snakefile
+    assert 'SEG_TIMEOUT = _coerce_positive_int(SEG_CONFIG.get("timeout"))' in snakefile
+    assert '--totalseg-timeout {SEG_TIMEOUT}' in snakefile
+    radiomics_ignored = snakefile.split("_radiomics_scientific_config = {", 1)[1].split("),", 1)[0]
+    assert '"task_timeout"' in radiomics_ignored
+    segmentation_ignored = snakefile.split('SEGMENTATION_CONFIG_DEPENDENCY = _dependency_path(', 1)[1].split("),", 1)[0]
+    assert '"timeout"' in segmentation_ignored

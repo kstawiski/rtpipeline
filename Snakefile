@@ -357,6 +357,8 @@ if isinstance(SEG_EXTRA_MODELS, str):
 else:
     SEG_EXTRA_MODELS = [str(m).strip() for m in SEG_EXTRA_MODELS if str(m).strip()]
 SEG_FAST = bool(SEG_CONFIG.get("fast", False))
+# Execution-only limits: a loaded host needs more time for the same result.
+SEG_TIMEOUT = _coerce_positive_int(SEG_CONFIG.get("timeout"))
 _seg_subset = SEG_CONFIG.get("roi_subset")
 if isinstance(_seg_subset, str):
     SEG_ROI_SUBSET = _seg_subset
@@ -452,6 +454,7 @@ CAMPAIGN_MIN_COMPLETION_FRACTION = float(config.get("campaign_min_completion_fra
 CAMPAIGN_REQUIRE_ALL_COURSES = bool(config.get("campaign_require_all_courses", False))
 RADIOMICS_ENABLED = bool(RADIOMICS_CONFIG.get("enabled", False))
 RADIOMICS_SEQUENTIAL = bool(RADIOMICS_CONFIG.get("sequential", False))
+RADIOMICS_TASK_TIMEOUT = _coerce_positive_int(RADIOMICS_CONFIG.get("task_timeout"))
 _radiomics_params_mr_cfg = RADIOMICS_CONFIG.get("mr_params_file")
 if _radiomics_params_mr_cfg:
     params_mr_path = Path(_radiomics_params_mr_cfg)
@@ -582,6 +585,7 @@ SEGMENTATION_CONFIG_DEPENDENCY = _dependency_path(
                 "workers",
                 "thread_limit",
                 "temp_root",
+                "timeout",
                 "nr_threads_resample",
                 "nr_threads_save",
                 "num_proc_preprocessing",
@@ -686,6 +690,7 @@ _radiomics_scientific_config = {
             "params_file",
             "mr_params_file",
             "roi_class_map_file",
+            "task_timeout",
         },
     ),
     "use_cropped": bool(
@@ -1176,6 +1181,7 @@ checkpoint organize_courses:
 _seg_params_lambda = lambda w: (
     (f"--seg-temp-dir '{SEG_TEMP_DIR}' " if SEG_TEMP_DIR else "") +
     ("--totalseg-fast " if SEG_FAST else "") +
+    (f"--totalseg-timeout {SEG_TIMEOUT} " if SEG_TIMEOUT else "") +
     " ".join(f"--extra-seg-models '{m}'" for m in SEG_EXTRA_MODELS) + " " +
     (f"--totalseg-roi-subset '{SEG_ROI_SUBSET}' " if SEG_ROI_SUBSET else "") +
     (f"--totalseg-device '{SEG_DEVICE}' " if SEG_DEVICE else "") +
@@ -1386,6 +1392,7 @@ _radiomics_input_dict = {
 
 _radiomics_params_lambda = lambda w: (
     ("--sequential-radiomics " if RADIOMICS_SEQUENTIAL else "") +
+    (f"--radiomics-task-timeout {RADIOMICS_TASK_TIMEOUT} " if RADIOMICS_TASK_TIMEOUT else "") +
     (f"--radiomics-params '{RADIOMICS_PARAMS}' " if RADIOMICS_PARAMS else "") +
     (f"--radiomics-params-mr '{RADIOMICS_PARAMS_MR}' " if RADIOMICS_PARAMS_MR else "") +
     (f"--radiomics-max-voxels {RADIOMICS_MAX_VOXELS} " if RADIOMICS_MAX_VOXELS else "") +

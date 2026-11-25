@@ -38,6 +38,8 @@ segmentation:
   max_workers: 1           # Serializes GPU jobs. Raise only when GPUs have independent capacity.
   force_split: true        # Reduce peak GPU memory use before considering CPU fallback.
   allow_fallback: false    # Opt in to a CPU retry after failure. This can be much slower.
+  # Seconds allowed for one TotalSegmentator run (default 3600). Execution only.
+  # timeout: 3600
   nr_threads_resample: 1
   nr_threads_save: 1
   num_proc_preprocessing: 1
@@ -75,6 +77,9 @@ radiomics:
   # Unset: the packaged map. The map's content is bound into every CT radiomics and
   # robustness result, so a different map recomputes them.
   # roi_class_map_file: "/path/to/governed_roi_class_map.yaml"
+  # Seconds allowed for one ROI extraction (default 600; large ROIs get up to six
+  # times that). Raise it on a loaded host: a timeout is recorded as a failed ROI.
+  # task_timeout: 600
   thread_limit: 4
   skip_rois:
     - body

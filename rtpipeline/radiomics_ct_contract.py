@@ -195,6 +195,25 @@ def _load_roi_class_map(
     version = str(data.get("map_version") or "").strip()
     if not version:
         raise ValueError("CT ROI class map lacks map_version")
+    for section in ("classes", "manual_custom_crosswalk", "derived_crosswalk"):
+        if section in data and not isinstance(data[section], dict):
+            raise ValueError(f"CT ROI class map section {section} must be a mapping")
+    for class_name, spec in (data.get("classes") or {}).items():
+        declared = spec.get("primary_resegment_range_hu") if isinstance(spec, dict) else None
+        if declared is None:
+            continue
+        supported = _PRIMARY_WINDOWS.get(str(class_name))
+        try:
+            window = tuple(float(value) for value in declared)
+        except (TypeError, ValueError):
+            window = ()
+        if window != supported:
+            # The extraction windows are fixed in this release. A map that declares
+            # another window would be bound by hash and not applied.
+            raise ValueError(
+                f"CT ROI class map declares a primary HU window for class {class_name!r} "
+                "that this release does not apply"
+            )
     total = data.get("totalsegmentator")
     canonical_names = total.get("canonical_names") if isinstance(total, dict) else None
     expected_canonical_hash = (
