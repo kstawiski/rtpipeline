@@ -579,6 +579,129 @@ def test_parallel_radiomics_recovers_from_broken_pool_during_backfill(tmp_path, 
     )
 
 
+
+class _KilledWorkerExecutor:
+    """A pool whose worker is killed while it runs the task: the future ends with
+    BrokenProcessPool, as it does when the operating system kills a worker process."""
+
+    def __init__(self, healthy, result_fn):
+        self._healthy = healthy
+        self._result_fn = result_fn
+
+    def submit(self, fn, item):
+        fut = Future()
+        if self._healthy:
+            fut.set_result(self._result_fn(item))
+        else:
+            fut.set_exception(BrokenProcessPool("A process in the process pool was terminated abruptly"))
+        return fut
+
+    def shutdown(self, wait=True, cancel_futures=False):
+        pass
+
+
+class _KilledWorkerPoolFactory:
+    """The first `kills` pools lose their worker; later pools work."""
+
+    def __init__(self, kills, result_fn):
+        self._kills = kills
+        self._result_fn = result_fn
+        self.created = 0
+
+    def __call__(self, max_workers=None, mp_context=None, **_kwargs):
+        self.created += 1
+        return _KilledWorkerExecutor(self.created > self._kills, self._result_fn)
+
+
+@pytest.mark.requires_radiomics_env
+@pytest.mark.usefixtures("rasterizer_guard_stub")
+def test_parallel_radiomics_fails_the_course_when_the_pool_keeps_breaking(tmp_path, monkeypatch):
+    """A worker killed every time (an ROI that exhausts host memory) must end the course
+    with an error after a bounded number of rounds. Before the bound the same round was
+    repeated without end and without any record."""
+    course_dir = tmp_path / "course"
+    course_dirs = build_course_dirs(course_dir)
+    course_dirs.dicom_ct.mkdir(parents=True, exist_ok=True)
+    (course_dirs.dicom_ct / "image.dcm").write_bytes(b"test fixture")
+    roi_names = ["liver", "spleen", "urinary_bladder", "femur_left"]
+    _write_contract(course_dir)
+    contract = load_course_contract(course_dir)
+    planning_uid = str(contract.planning_ct["series_instance_uid"])
+    _write_rtstruct_with_rois(course_dir / "RS_auto.dcm", roi_names, planning_uid)
+
+    config = PipelineConfig(dicom_root=tmp_path / "dicom", output_root=tmp_path / "out", logs_root=tmp_path / "logs")
+
+    # Bypass the real PyRadiomics extractor construction / NumPy-version routing -- this
+    # test targets the submit/recovery control flow, not feature extraction itself.
+    monkeypatch.setattr(radiomics_mod, "_extractor", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        rp,
+        "effective_parameter_hashes_for_arms",
+        lambda *_args, **_kwargs: {
+            "primary_resegmented": "effective-primary",
+            "sensitivity_raw": "effective-sensitivity",
+        },
+    )
+    monkeypatch.setattr(radiomics_mod, "_load_series_image", lambda *_a, **_k: object())
+
+    factory = _KilledWorkerPoolFactory(
+        kills=10 ** 6,
+        result_fn=lambda task: rp._status_records(task, "success", "test success"),
+    )
+    monkeypatch.setattr(rp, "ProcessPoolExecutor", factory)
+
+    with pytest.raises(rp.RadiomicsCourseExtractionError, match="worker pool broke 3 times in a row"):
+        rp.parallel_radiomics_for_course(config, course_dir, max_workers=2)
+
+    assert factory.created == rp.MAX_POOL_BREAKS_WITHOUT_PROGRESS == 3
+    assert not (course_dir / "radiomics_ct.parquet").exists(), "no table may be published for the failed course"
+
+
+@pytest.mark.requires_radiomics_env
+@pytest.mark.usefixtures("rasterizer_guard_stub")
+def test_parallel_radiomics_survives_two_pool_breaks_without_progress(tmp_path, monkeypatch):
+    """A kill that passes is still recovered: two rounds lost in a row, the third completes."""
+    course_dir = tmp_path / "course"
+    course_dirs = build_course_dirs(course_dir)
+    course_dirs.dicom_ct.mkdir(parents=True, exist_ok=True)
+    (course_dirs.dicom_ct / "image.dcm").write_bytes(b"test fixture")
+    roi_names = ["liver", "spleen", "urinary_bladder", "femur_left"]
+    _write_contract(course_dir)
+    contract = load_course_contract(course_dir)
+    planning_uid = str(contract.planning_ct["series_instance_uid"])
+    _write_rtstruct_with_rois(course_dir / "RS_auto.dcm", roi_names, planning_uid)
+
+    config = PipelineConfig(dicom_root=tmp_path / "dicom", output_root=tmp_path / "out", logs_root=tmp_path / "logs")
+
+    # Bypass the real PyRadiomics extractor construction / NumPy-version routing -- this
+    # test targets the submit/recovery control flow, not feature extraction itself.
+    monkeypatch.setattr(radiomics_mod, "_extractor", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        rp,
+        "effective_parameter_hashes_for_arms",
+        lambda *_args, **_kwargs: {
+            "primary_resegmented": "effective-primary",
+            "sensitivity_raw": "effective-sensitivity",
+        },
+    )
+    monkeypatch.setattr(radiomics_mod, "_load_series_image", lambda *_a, **_k: object())
+
+    factory = _KilledWorkerPoolFactory(
+        kills=2,
+        result_fn=lambda task: rp._status_records(task, "success", "test success"),
+    )
+    monkeypatch.setattr(rp, "ProcessPoolExecutor", factory)
+
+    outcome = rp.parallel_radiomics_for_course(config, course_dir, max_workers=2)
+
+    assert factory.created == 3
+    assert outcome.status is RadiomicsCourseStatus.EXTRACTED
+    import pandas as pd  # type: ignore
+
+    df = pd.read_parquet(outcome.output_path.with_suffix(".parquet"), engine="pyarrow")
+    assert sorted(set(df["roi_original_name"].tolist())) == sorted(roi_names)
+
+
 def _dual_arm_roi_task(tmp_path, *, course_dir=None):
     course = Path(course_dir) if course_dir is not None else tmp_path
     return rp._RoiTask(
@@ -712,6 +835,115 @@ def test_parallel_worker_declared_skip_returns_status(monkeypatch, tmp_path):
     assert len(records) == 2
     assert {record["extraction_status"] for record in records} == {"declared_skip"}
     assert {record["roi_original_name"] for record in records} == {"PTV"}
+
+
+def test_roi_time_limit_inside_a_feature_computation_is_a_timeout_not_a_missing_feature(tmp_path, monkeypatch):
+    """The alarm fires while the extractor computes a feature. PyRadiomics catches
+    Exception around each feature, so an Exception from the alarm used to become one
+    missing value (accepted for MCC) in a row that completed as a success."""
+    import time
+
+    monkeypatch.setattr(rp, "_scaled_roi_timeout", lambda _base, _voxels: 1)
+    import numpy as np
+    import SimpleITK as sitk
+    import rtpipeline.radiomics_ct_contract as contract
+
+    class Image:
+        def GetSpacing(self):
+            return (1.0, 1.0, 1.0)
+
+    class Extractor:
+        def __init__(self):
+            self.settings = {
+                "resampledPixelSpacing": (1.0, 1.0, 1.0),
+                "minimumROISize": 1,
+                "minimumROIDimensions": 1,
+            }
+            self.enabledFeatures = {"shape": [], "firstorder": []}
+
+        def disableAllImageTypes(self):
+            return None
+
+        def enableImageTypeByName(self, *_args, **_kwargs):
+            return None
+
+        def disableAllFeatures(self):
+            self.enabledFeatures = {}
+
+        def enableFeatureClassByName(self, name):
+            self.enabledFeatures = {name: []}
+
+        def execute(self, _image, _mask):
+            if set(self.enabledFeatures) == {"shape"}:
+                return {"original_shape_MeshVolume": 125.0}
+            # As PyRadiomics does for every feature: an Exception raised while the
+            # feature is computed is caught and the feature recorded as missing.
+            try:
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    time.sleep(0.01)
+                value = 0.5
+            except Exception:
+                value = float("nan")
+            return {"original_firstorder_Mean": 42.0, "original_glcm_MCC": value}
+
+    class Builder:
+        def get_roi_mask_by_name(self, _roi_name):
+            return np.ones((5, 5, 5), dtype=bool)
+
+    rp._WORKER_STATE.clear()
+    rp._WORKER_STATE.update(
+        {
+            "img": sitk.Image([5, 5, 5], sitk.sitkInt16),
+            "extractor": Extractor(),
+            "skip_rois": set(),
+            "min_voxels": 1,
+            "max_voxels": 1000,
+            "base_timeout": 1,
+            "config": SimpleNamespace(),
+        }
+    )
+    monkeypatch.setattr(rp, "_get_builder", lambda _path: Builder())
+    monkeypatch.setattr(radiomics_mod, "_extractor", lambda *_a, **_k: Extractor())
+    monkeypatch.setattr(rp, "mask_is_cropped", lambda _mask: False)
+    monkeypatch.setattr(
+        contract,
+        "resampled_mask_qc",
+        lambda *_a, **_k: {
+            "morphologic_resampled_voxel_count": 125,
+            "resegment_after_count": 125,
+            "resegment_below_lower_count": 0,
+            "resegment_above_upper_count": 0,
+            "resegment_nonfinite_count": 0,
+            "components_26_before": 1,
+            "components_26_after": 1,
+            "largest_component_voxel_count_before": 125,
+            "largest_component_voxel_count_after": 125,
+            "largest_component_retained_fraction": 1.0,
+            "resegment_retained_fraction": 1.0,
+            "largest_component_fraction_after": 1.0,
+            "component_count_increased": False,
+            "observed_roi_dimensions_after_resegmentation": 3,
+        },
+    )
+    monkeypatch.setattr(
+        contract,
+        "_runtime_versions",
+        lambda: {
+            "pyradiomics_version": "test",
+            "simpleitk_version": "test",
+            "numpy_version": np.__version__,
+        },
+    )
+    task = _dual_arm_roi_task(
+        tmp_path, course_dir=tmp_path / "patient" / "course"
+    )
+
+    started = time.monotonic()
+    with pytest.raises(rp.RadiomicsRegionExtractionError) as caught:
+        rp._extract_one_uncached(task)
+    assert caught.value.failure_kind == "timeout"
+    assert time.monotonic() - started < 15, "the limit must end the extraction, not be swallowed"
 
 
 def test_parallel_success_record_uses_public_feature_schema_only(monkeypatch, tmp_path):

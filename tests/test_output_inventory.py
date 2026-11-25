@@ -76,6 +76,37 @@ def test_scientific_source_manifest_and_aggregate_use_the_same_rule(tmp_path):
     assert {p["path"] for p in snapshot(tmp_path)} == {"_COURSES/manifest_extra.json"}
 
 
+
+def test_mr_nifti_written_after_organize_does_not_stale_the_organized_course(tmp_path):
+    """The segmentation stage converts an MR series that organize left unconverted.
+    That file must not invalidate the course's organize publication."""
+    from course_contract_test_utils import write_bound_organize_progress
+    from rtpipeline.organize import _organized_artifacts, validate_organized_course_progress
+
+    course = tmp_path / "Output/P/C"
+    for name in ("DICOM/CT/ct1.dcm", "NIFTI/CT.nii.gz", "MR/series_1/DICOM/mr1.dcm"):
+        path = course / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"synthetic " + name.encode())
+    write_bound_organize_progress(course)
+    before = {p.relative_to(course).as_posix() for p in _organized_artifacts(course)}
+    assert before == {"DICOM/CT/ct1.dcm", "NIFTI/CT.nii.gz", "MR/series_1/DICOM/mr1.dcm"}
+    validate_organized_course_progress(course, verify_environment=False)
+
+    for name in ("MR/series_1/NIFTI/series_1_T2.nii.gz", "MR/series_1/NIFTI/series_1_T2.nii.metadata.json"):
+        path = course / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"written by the segmentation stage")
+    assert {p.relative_to(course).as_posix() for p in _organized_artifacts(course)} == before
+    validate_organized_course_progress(course, verify_environment=False)
+
+    # the rule stays strict for what organize does own
+    (course / "MR/series_1/DICOM/mr2.dcm").write_bytes(b"an image that organize never saw")
+    import pytest
+    with pytest.raises(ValueError, match="missing or stale"):
+        validate_organized_course_progress(course, verify_environment=False)
+
+
 def _durable_root_literals():
     """Every string literal in production code that names a progress root."""
     import ast

@@ -5610,6 +5610,12 @@ def _organized_artifacts(course_dir):
         paths.extend(p for p in (course_dir / name).rglob("*")
                      if p.is_file() and p.suffix != ".age" and "_cropped" not in p.name
                      and not is_operational_path(p.relative_to(course_dir))
+                     # The NIfTI of an MR series is not organize's alone: where organize's
+                     # best-effort conversion left none, the segmentation stage writes it
+                     # (segmentation.py, MR series of a course). Counted here, that later
+                     # file made the course's organize publication look stale; the next
+                     # launch withdrew the manifest, reran organize and quarantined the course.
+                     and not (name == "MR" and "NIFTI" in p.relative_to(course_dir).parts[1:-1])
                      and "Segmentation_TotalSegmentator" not in p.relative_to(course_dir).parts
                      and not any(part.startswith(".") for part in p.relative_to(course_dir).parts))
     for name in ("RP.dcm", "RD.dcm", "RS.dcm", "metadata/case_metadata.json", "metadata/case_metadata.xlsx",

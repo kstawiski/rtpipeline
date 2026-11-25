@@ -53,6 +53,26 @@ below.
   the same ROI. The sequential path's condition cache does not bind the map: after
   changing the map, remove a course's `.robustness-progress` before a sequential
   rerun (the course completion refuses stale rows otherwise).
+- A course with MR series is no longer dropped after its segmentation. Where
+  organize's best-effort conversion left an MR series without a NIfTI, the
+  segmentation stage writes one under `MR/<series>/NIFTI/`; organize counted every
+  file under `MR/` as its own, so the course's organize publication then looked
+  stale, the next launch withdrew the course manifest, reran organize and moved the
+  course to technical quarantine. MR NIfTI files are no longer part of the organize
+  publication.
+- The per-ROI radiomics time limit can no longer end as a missing feature. When
+  the limit fired while PyRadiomics was computing a feature, PyRadiomics caught the
+  error and recorded that one feature as missing; the row then completed as a
+  success, and for `glcm_MCC`, the slowest feature and the one allowed to be
+  undefined, it was accepted as `complete_with_undefined`. The limit now ends the
+  extraction and the ROI is recorded as timed out. Rows of earlier releases with
+  `radiomics_feature_completeness` equal to `complete_with_undefined` may hold
+  such a value lost to host load.
+- A CT radiomics worker pool that breaks three times in a row without finishing an
+  ROI task (a worker killed again and again, typically by the operating system for
+  memory) now fails the course with an error. It used to repeat the same round
+  without end and without a record. A pool that breaks and then recovers is
+  retried as before.
 - `radiomics.task_timeout` and `segmentation.timeout` set the per-ROI extraction
   limit and the TotalSegmentator limit from the workflow configuration. Both are
   execution settings and do not invalidate results. The defaults are unchanged.

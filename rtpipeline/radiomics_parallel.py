@@ -214,6 +214,22 @@ def _default_skip_rois() -> Set[str]:
     return set()
 
 
+class RoiBudgetExceeded(BaseException):
+    """The per-ROI time limit fired.
+
+    Deliberately not an Exception. PyRadiomics computes each feature inside
+    ``except Exception`` and records a feature that raises as missing, so an
+    Exception raised by the alarm while a feature is being computed becomes one
+    missing value in a row that then completes as a success, and the alarm is
+    spent. A BaseException passes through and the ROI is recorded as timed out.
+    """
+
+
+# Consecutive worker-pool breaks without a finished ROI task after which a course
+# is failed instead of retried again (see parallel_radiomics_for_course).
+MAX_POOL_BREAKS_WITHOUT_PROGRESS = 3
+
+
 def _derive_voxel_limits(config: Any) -> Tuple[int, int]:
     max_voxels = getattr(config, "radiomics_max_voxels", None)
     max_voxels = 15_000_000 if max_voxels in (None, "") else int(max_voxels)
@@ -877,7 +893,7 @@ def _extract_one_with_geometry(task: _RoiTask) -> List[Dict[str, Any]]:
     )
 
     def _timeout_handler(_signum, _frame):
-        raise TimeoutError(
+        raise RoiBudgetExceeded(
             f"ROI {task.roi_name} exceeded its {roi_timeout}s radiomics budget "
             f"({estimated_voxels:.0f} estimated resampled voxels)"
         )
@@ -935,7 +951,7 @@ def _extract_one_with_geometry(task: _RoiTask) -> List[Dict[str, Any]]:
             progress_root=Path(task.course_dir) / ".radiomics-progress",
             progress_context=radiomics_settings(_WORKER_STATE["config"]),
         )
-    except TimeoutError as exc:
+    except (RoiBudgetExceeded, TimeoutError) as exc:
         raise RadiomicsRegionExtractionError(str(exc), failure_kind="timeout") from exc
     except Exception as exc:
         from .durable_progress import DurableProgressError
@@ -1767,6 +1783,11 @@ def parallel_radiomics_for_course(
         _invalidate_radiomics_outputs(out_path)
 
     pending_tasks: List[_RoiTask] = list(tasks)
+    # A worker killed by the operating system breaks the pool, and the round is
+    # repeated with a fresh pool. That recovers from a passing kill. A kill that
+    # recurs (an ROI that exhausts host memory every time) would repeat the same
+    # round forever, so rounds that break without finishing a single task are counted.
+    pool_breaks_without_progress = 0
     start_time = time.monotonic()
     last_log = start_time
 
@@ -1942,6 +1963,18 @@ def parallel_radiomics_for_course(
                 # they were still in task_iter, AND a task lost mid-submit if the
                 # pool broke during backfill.
                 pending_tasks = [task for task in round_tasks if task not in completed]
+                if len(pending_tasks) == len(round_tasks):
+                    pool_breaks_without_progress += 1
+                else:
+                    pool_breaks_without_progress = 0
+                if pool_breaks_without_progress >= MAX_POOL_BREAKS_WITHOUT_PROGRESS:
+                    fatal_error = RadiomicsCourseExtractionError(
+                        f"Radiomics course {course_dir} is incomplete: the worker pool broke "
+                        f"{pool_breaks_without_progress} times in a row without finishing an ROI task "
+                        f"({len(pending_tasks)} task(s) left); a worker is being killed, "
+                        "most likely by the operating system for memory"
+                    )
+                    pending_tasks = []
             else:
                 pending_tasks = []
 
