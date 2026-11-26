@@ -53,6 +53,17 @@ below.
   the same ROI. The sequential path's condition cache does not bind the map: after
   changing the map, remove a course's `.robustness-progress` before a sequential
   rerun (the course completion refuses stale rows otherwise).
+- Target robustness no longer refuses a whole course for an unselected name
+  collision in the generated structure set. Where `RS_custom.dcm` holds two
+  declarations of one name (a copied clinician contour and the pipeline's derived
+  structure of that name, for example `bowel_bag`) and neither is selected for
+  robustness, the stage refuses those declarations by ROI number, records the
+  refusal with its file, SOP instance UID and both colliding declarations, and
+  measures the unambiguous targets as before. A collision that touches a selected
+  structure, a collision in the clinician's or a model structure set, and two
+  declarations of exactly the same name still refuse the course. Campaign closure
+  records an identity refusal only when the failure names that collision in that
+  file. Nominal radiomics already refused only the colliding name.
 - A course with MR series is no longer dropped after its segmentation. Where
   organize's best-effort conversion left an MR series without a NIfTI, the
   segmentation stage writes one under `MR/<series>/NIFTI/`; organize counted every

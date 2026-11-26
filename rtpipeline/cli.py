@@ -1600,6 +1600,7 @@ def _radiomics_robustness_course(argv: list[str]) -> int:
                     run_identifier=failure_run_id,
                     failed_evidence=partial.evidence_path if partial else None,
                     custom_structures_config=pipeline_config.custom_structures_config,
+                    failure_detail=str(e),
                 )
                 failure_rows = _json.loads(
                     dispositions_path.read_text(encoding="utf-8")

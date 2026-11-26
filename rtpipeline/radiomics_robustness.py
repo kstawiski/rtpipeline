@@ -1843,8 +1843,14 @@ def write_robustness_failure_dispositions(
     run_identifier: Optional[str] = None,
     failed_evidence: Optional[Path] = None,
     custom_structures_config: Optional[Path] = None,
+    failure_detail: Optional[str] = None,
 ) -> Path:
     """Publish a failure disposition sidecar for a run that died technically.
+
+    ``failure_detail`` is the producer's exception text. When given, a
+    collision in RS_custom is recorded as the cause only if that text names it
+    for that file: the producer refuses such a collision alone when none of
+    its declarations is selected, so it need not have ended the run.
 
     The producer invalidates the previous sidecar before doing anything that
     can fail. Identity refusals persist source errors before raising; other
@@ -1896,6 +1902,10 @@ def write_robustness_failure_dispositions(
                 **{field: binding[field] for field in ROBUSTNESS_SOURCE_BINDING_FIELDS},
                 "error_type": type(exc).__name__, "reason": str(exc)[:500],
             })
+            continue
+        if (ambiguous and failure_detail is not None and binding["segmentation_source"] == "Custom"
+                and not ("RTSTRUCT_AMBIGUOUS_ROI_NAME" in failure_detail
+                         and binding["source_path"] in failure_detail)):
             continue
         detail = f"RTSTRUCT_AMBIGUOUS_ROI_NAME: {sorted(ambiguous)!r} in {binding['source_path']}"
         for declarations in ambiguous.values():
@@ -6220,8 +6230,11 @@ def robustness_for_course(
         try:
             return _rtstruct_masks(*args, **kwargs)
         except RadiomicsCourseExtractionError as exc:
+            # Declarations refused alone did not stop the read; a failure
+            # after them is not an identity refusal of the course.
             refusals = [row for row in kwargs["failure_outcomes"]
-                        if row.get("structural_code") == "RTSTRUCT_AMBIGUOUS_ROI_NAME"]
+                        if row.get("structural_code") == "RTSTRUCT_AMBIGUOUS_ROI_NAME"
+                        and row.get("refusal_scope") != "declaration"]
             if refusals:
                 if binding is None:
                     raise RuntimeError("Cannot persist unbound RTSTRUCT identity refusals") from exc
@@ -6562,6 +6575,11 @@ def robustness_for_course(
                 rs_custom,
                 failure_outcomes=custom_sink,
                 **_generated_source_selection_policy(rs_custom),
+                # Only here may a name shared by unselected declarations (a
+                # derived structure named like a copied clinician contour)
+                # refuse those declarations alone; a shared selected name, and
+                # any collision in a model RTSTRUCT, still voids the source.
+                tolerate_unselected_ambiguity=True,
                 structural_inventory=rtstruct_inventories.get(Path(rs_custom)),
                 scoped_reader=True,
                 retain_mask=_retain_selectable("Custom"),

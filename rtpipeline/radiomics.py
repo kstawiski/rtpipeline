@@ -1291,6 +1291,7 @@ def _rtstruct_masks(
     govern_every_roi: bool = False,
     quantized_scope_rescue: bool = False,
     series_uid: Optional[str] = None,
+    tolerate_unselected_ambiguity: bool = False,
 ) -> Dict[str, Optional[np.ndarray]]:
     """Convert RTSTRUCT ROIs to image-grid (y, x, z) boolean masks.
 
@@ -1336,6 +1337,17 @@ def _rtstruct_masks(
     scoped reader, and a scope or unmeasurable-contour finding becomes a
     governed ``structural_nonmeasurement`` rather than an extraction error.
     MR radiomics uses it; every ROI there is published.
+
+    ``tolerate_unselected_ambiguity`` (with ``tolerate_unselected``, a
+    requiredness map, an inventory and an outcome sink) narrows the refusal of
+    a name shared by several declarations to those declarations, when the
+    selection decision for each is certain: each is contoured without a
+    structural finding, stored without surrounding whitespace and with a
+    stored name of its own, present in the map and not required. Each is
+    recorded with ``RTSTRUCT_AMBIGUOUS_ROI_NAME``, ``refusal_scope``
+    ``declaration`` and the colliding declarations, and skipped; the other
+    ROIs are read. Any other shared name still voids the source. No
+    declaration is ever chosen for a shared name.
     """
     from .radiomics_rasterizer import require_radiomics_rasterizer
     require_radiomics_rasterizer()
@@ -1423,6 +1435,7 @@ def _rtstruct_masks(
     if best_effort and failure_outcomes is None:
         raise ValueError("best-effort RTSTRUCT extraction requires a failure_outcomes sink")
 
+    identity_refused: set[str] = set()
     if Path(rs_path).is_file():
         from .rtstruct_geometry import ambiguous_roi_names
         try:
@@ -1432,16 +1445,40 @@ def _rtstruct_masks(
         ambiguous = ambiguous_roi_names(source_dataset)
         if ambiguous:
             detail = f"RTSTRUCT_AMBIGUOUS_ROI_NAME: {sorted(ambiguous)!r} in {rs_path}"
+            declared = [entry for declarations in ambiguous.values() for entry in declarations]
+            observed = {str(getattr(observation, "roi_number", "")): observation
+                        for observation in getattr(structural_inventory, "named_rois", ())}
+            tolerated = (
+                tolerate_unselected_ambiguity and tolerate_unselected
+                and requiredness_by_roi is not None and failure_outcomes is not None
+                and len({str(name) for _, name in declared}) == len(declared)
+                and all(
+                    str(name) == str(name).strip()
+                    and str(name) in requiredness_by_roi
+                    and not _is_required(name)
+                    and str(number) in observed
+                    and not observed[str(number)].structural_code
+                    for number, name in declared
+                )
+            )
+            colliding = [{"roi_number": str(number), "roi_name": str(name)} for number, name in declared]
             if failure_outcomes is not None:
-                for declarations in ambiguous.values():
-                    for number, stored_name in declarations:
-                        failure_outcomes.append({
-                            "roi_name": stored_name, "roi_number": str(number),
-                            "status": "failed", "failure_kind": "ambiguous_roi_identity",
-                            "structural_code": "RTSTRUCT_AMBIGUOUS_ROI_NAME",
-                            "reason": detail, "source_path": str(rs_path),
-                        })
-            raise RadiomicsCourseExtractionError(detail)
+                for number, stored_name in declared:
+                    failure_outcomes.append({
+                        "roi_name": stored_name, "roi_number": str(number),
+                        "status": "failed", "failure_kind": "ambiguous_roi_identity",
+                        "structural_code": "RTSTRUCT_AMBIGUOUS_ROI_NAME",
+                        "reason": detail, "source_path": str(rs_path),
+                        **({"refusal_scope": "declaration", "colliding_declarations": colliding}
+                           if tolerated else {}),
+                    })
+            if not tolerated:
+                raise RadiomicsCourseExtractionError(detail)
+            identity_refused = {str(name) for _, name in declared}
+            logger.warning(
+                "Unselected ROIs %s in %s share one name; each declaration is refused "
+                "and the other ROIs are read", sorted(identity_refused), rs_path,
+            )
 
     # Inspect the source before invoking rt-utils. In particular, a declared ROI
     # without ContourSequence is an inventory observation, not an AttributeError
@@ -1489,6 +1526,8 @@ def _rtstruct_masks(
     }
     for observation in inventory_observations.values():
         from .rtstruct_geometry import NONVOLUMETRIC_CODES
+        if str(observation.name) in identity_refused:
+            continue
         if observation.structural_code in NONVOLUMETRIC_CODES:
             if ''.join(ch for ch in observation.name.lower() if ch.isalnum()) in normalized_skips:
                 # The caller publishes the declared-skip arm rows. Do not also
@@ -1643,6 +1682,8 @@ def _rtstruct_masks(
         norm_name = ''.join(ch for ch in str(name).lower() if ch.isalnum())
         if norm_name in normalized_skips:
             logger.debug("Skipping configured radiomics ROI %s in %s", name, rs_path)
+            continue
+        if str(name) in identity_refused:
             continue
         retain = retain_mask is None or bool(retain_mask(str(name)))
         reader, indexed_reader = rt, legacy_indexed
