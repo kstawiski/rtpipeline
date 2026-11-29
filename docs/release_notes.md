@@ -5,8 +5,9 @@
 ## 3.0.8 — 2026-11-29
 
 - Cohort radiomics robustness aggregation caches each structure, segmentation source,
-  and extraction arm together. The workflow uses its reserved threads for scope
-  workers. Cohort summary values and raw measurements are unchanged.
+  and extraction arm together. An optional worker pool is available through the Python interface (`workers=`).
+  The workflow runs this step serially. Cohort summary values and raw measurements
+  are unchanged.
 
 ## 3.0.7 — 2026-11-24
 
