@@ -1873,6 +1873,7 @@ rule aggregate_radiomics_robustness:
         PYTHONPATH="{params.root_dir}:${{PYTHONPATH:-}}" "{params.python}" -m rtpipeline.cli radiomics-robustness-aggregate \
             --manifest {input.manifest} \
             --output-root {params.output_dir} \
+            --workers {threads} \
             --output {output.summary} \
             --config {params.configfile} \
             > {log} 2>&1

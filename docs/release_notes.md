@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 3.0.8 — 2026-11-29
+
+- Cohort radiomics robustness aggregation caches each structure, segmentation source,
+  and extraction arm together. The workflow uses its reserved threads for scope
+  workers. Cohort summary values and raw measurements are unchanged.
+
 ## 3.0.7 — 2026-11-24
 
 Cite this release by version and by the DOI archived for the `v3.0.7` tag (see

@@ -1773,11 +1773,15 @@ def _radiomics_robustness_aggregate(argv: list[str]) -> int:
     )
     p.add_argument("--output", required=True, help="Output Excel file")
     p.add_argument("--config", default="config.yaml", help="Path to config YAML")
+    p.add_argument("--workers", type=int, default=1,
+                   help="Maximum number of scope workers (default: 1)")
     p.add_argument("--campaign-mode", action="store_true")
     p.add_argument("--campaign-require-all-courses", action="store_true")
     p.add_argument("--campaign-min-completion-fraction", type=float, default=None)
     p.add_argument("-v", "--verbose", action="store_true", help="Verbose logging")
     args = p.parse_args(argv)
+    if args.workers < 1:
+        p.error("--workers must be at least 1")
 
     level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(level=level, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -1879,6 +1883,7 @@ def _radiomics_robustness_aggregate(argv: list[str]) -> int:
                 input_paths, output_path, rob_config,
                 custom_structures_config=active_custom_structures,
                 active_ct_parameters_path=active_ct_parameters_path,
+                workers=args.workers,
             )
             logger.info("Aggregation complete: %s", output_path)
             return 0
@@ -1912,6 +1917,7 @@ def _radiomics_robustness_aggregate(argv: list[str]) -> int:
             campaign_min_completion_fraction=args.campaign_min_completion_fraction,
             custom_structures_config=active_custom_structures,
             active_ct_parameters_path=active_ct_parameters_path,
+            workers=args.workers,
         )
         logger.info(
             "Cohort robustness accounting complete for %d manifest course(s): %s",

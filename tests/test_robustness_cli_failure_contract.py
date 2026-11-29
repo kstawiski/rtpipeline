@@ -854,7 +854,8 @@ def test_a_valid_configuration_still_routes_manifest_aggregation(tmp_path, monke
     (admitted, out, cfg, cohort, policy), = calls
     assert policy == {"campaign_mode": False, "campaign_require_all_courses": False, "campaign_min_completion_fraction": 0.5,
                       "custom_structures_config": Path(cli.__file__).with_name("custom_structures_pelvic.yaml"),
-                      "active_ct_parameters_path": Path(cli.__file__).with_name("radiomics_params.yaml")}
+                      "active_ct_parameters_path": Path(cli.__file__).with_name("radiomics_params.yaml"),
+                      "workers": 1}
     assert out == output.resolve()
     assert cohort is cohort_metadata
     assert cfg.enabled is True
@@ -1039,6 +1040,7 @@ def test_the_disabled_aggregate_branch_fails_closed_and_withdraws_the_stale_pair
                 "log": str(log),
                 "output.summary": str(summary),
                 "input.manifest": str(tmp_path / "manifest.json"),
+                "threads": "1",
                 "params.robustness_enabled": "False",
                 "params.raw_values": str(raw),
                 "params.output_dir": str(tmp_path),

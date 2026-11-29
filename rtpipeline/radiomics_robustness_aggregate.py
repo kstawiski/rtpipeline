@@ -6,10 +6,15 @@ between courses. Publication uses the existing paired-output transaction.
 """
 from __future__ import annotations
 
+from collections import deque
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from io import BytesIO
+from itertools import groupby
 import json
 from pathlib import Path
+import pickle
 from tempfile import TemporaryDirectory
 from typing import Mapping, Sequence
 
@@ -19,6 +24,8 @@ import pyarrow.parquet as pq
 
 from . import radiomics_robustness as rr
 from .course_manifest import parse_course_manifest, require_no_output_symlinks
+from .extraction_progress import BoundItem, digest, pack_frame, unpack_frame
+from .utils import radiomics_mp_context
 
 
 @dataclass(frozen=True)
@@ -99,6 +106,73 @@ def _dictionary_table(frame, schema):
     ], names=table.column_names)
 
 
+def _scope_identity(key):
+    # Impossible-only scopes can have null keys. Distinct NaN objects do not
+    # make a reusable cache identity.
+    if not isinstance(key, tuple):
+        key = (key,)
+    return tuple(None if pd.isna(value) else value for value in key)
+
+
+def _summarize_scope(path, group_count, config):
+    summaries = []
+    with path.open("rb") as stream:
+        for _ in range(group_count):
+            summaries.append(rr.summarize_feature_stability(pickle.load(stream), config))
+    return pd.concat(summaries, ignore_index=True)
+
+
+def _scope_worker_loop(channel, config):
+    with channel:
+        while True:
+            try:
+                path, group_count = channel.recv()
+            except EOFError:
+                return
+            try:
+                summary = _summarize_scope(path, group_count, config)
+            except Exception as error:
+                channel.send((None, error))
+            else:
+                channel.send((summary, None))
+                del summary
+
+
+@contextmanager
+def _scope_worker(context, config):
+    # Send one task per pipe so no feeder queue retains input frames.
+    parent, child = context.Pipe()
+    with parent, child:
+        process = context.Process(target=_scope_worker_loop, args=(child, config))
+        process.start()
+        child.close()
+        try:
+            yield parent
+        except BaseException:
+            process.terminate()
+            raise
+        finally:
+            parent.close()
+            process.join()
+            process.close()
+
+
+def _collect_scope(job, idle):
+    path, item, worker, summary = job
+    if worker is not None:
+        try:
+            summary, error = worker.recv()
+        except EOFError as error:
+            raise RuntimeError("robustness scope worker exited before returning a result") from error
+        if error is not None:
+            raise error
+        idle.append(worker)
+    if item is not None:
+        item.commit(pack_frame(summary))
+    path.unlink()
+    return summary
+
+
 class _StagedValues:
     """Disk-backed raw frames and compact per-feature Arrow accumulators."""
 
@@ -114,17 +188,15 @@ class _StagedValues:
 
     def add(self, frame):
         if self.progress_root:
-            from .extraction_progress import BoundItem, pack_frame, unpack_frame, digest
             packed = pack_frame(frame)
             item = BoundItem(self.progress_root / "partitions",
                 [frame[c].astype(str).unique().tolist() for c in ("patient_id", "course_id") if c in frame],
                 {"stage": "validated_robustness_partition"}, {"table": digest(packed)},
                 code=_reduction_code(), environment=_reduction_environment())
-            cached = item.load()
-            if cached is None:
+            if item.load() is None:
                 item.commit(packed)
-            else:
-                frame = unpack_frame(cached)
+            # The already-admitted frame has the matching packed digest.
+            # Keep its dtypes on both paths so reductions bind the same bytes.
         path = self.directory / f"{len(self.paths):06d}.parquet"
         frame.to_parquet(path, index=False)
         self.paths.append(path)
@@ -189,40 +261,74 @@ class _StagedValues:
                 inventory[column] = inventory[column].astype(object)
             rr._validate_cohort_feature_sets(inventory)
 
-    def summaries(self, config):
-        summaries = []
-        covered_scopes = set()
-        for key in sorted(self.accumulators):
-            tables = self.accumulators.pop(key)
-            group = pa.concat_tables(tables, promote_options="permissive").to_pandas()
-            for column in group.select_dtypes("category"):
-                group[column] = group[column].astype(object)
-            scope_key = key[:-1]
-            covered_scopes.add(scope_key)
-            impossible = self.impossible_scopes.get(scope_key, [])
-            if impossible:
-                group = pd.concat([group, *impossible], ignore_index=True)
-            if self.progress_root:
-                from .extraction_progress import BoundItem, pack_frame, unpack_frame, digest
-                item = BoundItem(self.progress_root / "reductions", list(key), config,
-                    {"group": digest(pack_frame(group))}, code=_reduction_code(), environment=_reduction_environment())
-                cached = item.load()
-                if cached is None:
-                    summary = rr.summarize_feature_stability(group, config)
-                    item.commit(pack_frame(summary))
-                else:
+    def _feature_group(self, key, impossible):
+        tables = self.accumulators.pop(key)
+        group = pa.concat_tables(tables, promote_options="permissive").to_pandas()
+        for column in group.select_dtypes("category"):
+            group[column] = group[column].astype(object)
+        if impossible:
+            group = pd.concat([group, *impossible], ignore_index=True)
+        return group
+
+    def _scope_groups(self):
+        for scope_key, keys in groupby(sorted(self.accumulators), key=lambda key: key[:-1]):
+            yield scope_key, map(
+                partial(self._feature_group, impossible=self.impossible_scopes.pop(scope_key, [])),
+                keys,
+            )
+
+        uncovered = {}
+        for scope_key in list(self.impossible_scopes):
+            uncovered.setdefault(_scope_identity(scope_key), []).append(
+                self.impossible_scopes.pop(scope_key),
+            )
+        for scope_key in list(uncovered):
+            yield scope_key, (pd.concat(rows, ignore_index=True) for rows in uncovered.pop(scope_key))
+
+    def _scope_summaries(self, config, workers):
+        pending, idle = deque(), []
+        context = radiomics_mp_context() if workers > 1 else None
+        with TemporaryDirectory(prefix=".reduce-", dir=self.directory) as directory, ExitStack() as pool:
+            for index, (scope_key, groups) in enumerate(self._scope_groups()):
+                path = Path(directory) / f"{index}.pkl"
+                group_digests = []
+                # This private, disposable stream holds one scope. The parent
+                # and each worker materialize only one feature frame at a time.
+                with path.open("wb") as stream:
+                    for group_count, group in enumerate(groups, start=1):
+                        if self.progress_root:
+                            group_digests.append(digest(pack_frame(group)))
+                        pickle.dump(group, stream, protocol=pickle.HIGHEST_PROTOCOL)
+                        del group
+                del groups
+                item = cached = worker = summary = None
+                if self.progress_root:
+                    item = BoundItem(self.progress_root / "reductions" / "scope-v1", scope_key,
+                        config, {"groups": group_digests}, code=_reduction_code(),
+                        environment=self.environment_snapshot)
+                    cached = item.load()
+                if cached is not None:
+                    item = None
                     summary = unpack_frame(cached)
-                summaries.append(summary)
-            else:
-                summaries.append(rr.summarize_feature_stability(group, config))
-        for scope_key, impossible in self.impossible_scopes.items():
-            if scope_key not in covered_scopes:
-                summaries.append(rr.summarize_feature_stability(
-                    pd.concat(impossible, ignore_index=True), config,
-                ))
+                elif context is None:
+                    summary = _summarize_scope(path, group_count, config)
+                else:
+                    worker = idle.pop() if idle else pool.enter_context(_scope_worker(context, config))
+                    worker.send((path, group_count))
+                pending.append((path, item, worker, summary))
+                if len(pending) == workers:
+                    yield _collect_scope(pending.popleft(), idle)
+            while pending:
+                yield _collect_scope(pending.popleft(), idle)
+
+    def summaries(self, config, *, workers=1):
+        if workers < 1:
+            raise ValueError("workers must be at least 1")
+        had_impossible = bool(self.impossible_scopes)
+        summaries = list(self._scope_summaries(config, workers))
         if summaries:
             summary = pd.concat(summaries, ignore_index=True)
-            if self.impossible_scopes:
+            if had_impossible:
                 scope_columns = self.groups[:-1]
                 named = summary["feature_name"].notna()
                 summary = pd.concat([
@@ -299,7 +405,7 @@ def _reduction_environment():
     return environment_record(("numpy", "pandas", "scipy", "pingouin", "pyarrow", "openpyxl"))
 
 
-def _publish(staged, output, config, *, extra_sheets=(), verify_evidence=None, source_snapshots=()):
+def _publish(staged, output, config, *, workers=1, extra_sheets=(), verify_evidence=None, source_snapshots=()):
     from .durable_progress import file_sha256, make_binding
     from .extraction_progress import scientific
     def verify():
@@ -310,7 +416,7 @@ def _publish(staged, output, config, *, extra_sheets=(), verify_evidence=None, s
         if verify_evidence:
             verify_evidence()
     staged.prepare()
-    summary, per_source = staged.summaries(config)
+    summary, per_source = staged.summaries(config, workers=workers)
     output, raw = rr.robustness_cohort_output_paths(output)
     rr._publish_robustness_cohort_outputs(
         output_excel=output, raw_parquet_path=raw, raw_frame=staged,
@@ -336,7 +442,7 @@ def _duplicate(registry, key, path, repeated):
 
 def aggregate_robustness_results(
     input_parquets, output_excel, rob_config, *,
-    custom_structures_config=None, active_ct_parameters_path: Path | None = None,
+    custom_structures_config=None, active_ct_parameters_path: Path | None = None, workers: int = 1,
 ):
     """Aggregate per-course robustness results into a cohort-level Excel summary.
 
@@ -380,7 +486,7 @@ def aggregate_robustness_results(
                     if getattr(fresh, field) != getattr(expected, field):
                         raise ValueError("robustness aggregate input snapshot changed: " + field)
                 del fresh
-        _publish(staged, output_excel, rob_config, verify_evidence=verify)
+        _publish(staged, output_excel, rob_config, workers=workers, verify_evidence=verify)
 
 
 def aggregate_robustness_cohort(
@@ -390,6 +496,7 @@ def aggregate_robustness_cohort(
     campaign_min_completion_fraction: float = 0.5,
     custom_structures_config: Path | None = None,
     active_ct_parameters_path: Path | None = None,
+    workers: int = 1,
 ):
     """Account for exact manifest membership with one live admitted frame.
 
@@ -461,7 +568,7 @@ def aggregate_robustness_cohort(
             if ((campaign_require_all_courses and completed != len(course_outcomes))
                     or fraction < campaign_min_completion_fraction):
                 raise RuntimeError(f"Campaign robustness completion gate failed: {completed}/{len(course_outcomes)} courses ({fraction:.3f})")
-        _publish(staged, output_excel, rob_config,
+        _publish(staged, output_excel, rob_config, workers=workers,
                  extra_sheets=[*rr._robustness_accounting_sheets(course_outcomes, snapshots),
                                ("source_dispositions", rr._robustness_source_disposition_rows(snapshots))],
                  verify_evidence=verify,
