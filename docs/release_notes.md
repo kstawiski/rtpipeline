@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 3.0.9 — 2026-11-30
+
+- MR radiomics tables and checkpoints no longer make an organized course appear
+  stale during aggregation or trigger quarantine on resume. Organize still
+  checks for added, removed, or changed files in its own inventory.
+
 ## 3.0.8 — 2026-11-29
 
 - Cohort radiomics robustness aggregation caches each structure, segmentation source,

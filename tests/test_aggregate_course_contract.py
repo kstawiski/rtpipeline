@@ -5,14 +5,28 @@ import json
 from pathlib import Path
 
 import pandas as pd
+import pydicom
 import pytest
 
 from course_contract_test_utils import (
     write_bound_aggregation_sentinels,
     write_minimal_course_contract,
     write_synthetic_plan_and_dose,
+    write_synthetic_planning_ct,
 )
+from rtpipeline.artifact_progress import ArtifactItem, code_files, inventory
+from rtpipeline.config_dependencies import materialize_stage_dependency
 from rtpipeline.dvh import dvh_for_course
+from rtpipeline.extraction_progress import runtime_environment
+from rtpipeline.organize import (
+    _ORGANIZE_PROGRESS_CODE,
+    _organized_artifacts,
+    _publish_course_progress_marker,
+    validate_organized_course_progress,
+)
+from rtpipeline.organize_ledger import STATUS_VALIDATED, write_organize_ledger
+from rtpipeline.stage_completion import write_stage_completion_sentinel
+from rtpipeline.workflow_delegate import _validate_organize
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -215,3 +229,140 @@ def test_aggregation_accepts_plan_only_not_computed_and_records_reason(
     attrition = pd.read_csv(results_dir / "campaign_attrition.csv")
     assert attrition.loc[0, "status"] == "not_computed"
     assert attrition.loc[0, "reasons"] == "plan_only_no_authoritative_dose_grid"
+
+
+_MR_RADIOMICS_OUTPUTS = (
+    "MR/radiomics_mr.xlsx",
+    "MR/radiomics_mr.parquet",
+    "MR/radiomics_mr_checkpoint.parquet",
+)
+_LATER_OUTPUTS = (
+    *_MR_RADIOMICS_OUTPUTS,
+    "MR/.radiomics_mr.xlsx.synthetic.tmp.xlsx",
+    "MR/.radiomics_mr.parquet.synthetic.tmp.parquet",
+    "MR/.radiomics_mr_checkpoint.parquet.123.tmp",
+    "MR/.radiomics_mr_checkpoint.parquet.synthetic",
+    "MR/.radiomics-progress/.lock-synthetic.jsonl",
+    "MR/.radiomics_mr-progress/synthetic/commit.json",
+    "MR/series/NIFTI/image.nii.gz",
+    "MR/series/NIFTI/image.nii.metadata.json",
+    "MR/series/NIFTI/.tmp_series/image.json",
+    "MR/series/Segmentation_TotalSegmentator/total_mr--liver.nii.gz",
+    "MR/series/Segmentation_TotalSegmentator/total_mr--multilabel.nii.gz",
+    "MR/series/Segmentation_TotalSegmentator/total_mr--segmentations.json",
+    "MR/series/Segmentation_TotalSegmentator/image--total_mr.dcm",
+    "MR/series/Segmentation_TotalSegmentator/image--total_mr.geometry.json",
+    "MR/series/Segmentation_TotalSegmentator/.image--total_mr.dcm.123.tmp.dcm",
+    "MR/series/Segmentation_TotalSegmentator/total_mr--ts_version.json",
+    "MR/series/Segmentation_TotalSegmentator/manifest.json",
+    "MR/series/Segmentation_TotalSegmentator/.model-progress/synthetic/commit.json",
+    "MR/series/Segmentation_TotalSegmentator/.model-progress/orphans/synthetic/total_mr--old.nii.gz",
+    "NIFTI/ct_cropped.nii.gz",
+    "NIFTI/.prepare-123-crop.nii.gz",
+    "metadata/radiomics_mr_roi_ledger.json",
+    "metadata/radiomics_mr_denominators.json",
+    "metadata/radiomics_mr_patient_ledger.json",
+    "metadata/radiomics_roi_ledger.json",
+    "metadata/radiomics_denominators.json",
+    "metadata/radiomics_patient_ledger.json",
+    "metadata/segmentation_status.json",
+)
+
+
+def _write_synthetic_outputs(course, paths):
+    for relative_path in paths:
+        path = course / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"synthetic downstream output")
+
+
+@pytest.fixture
+def organized_mr_course(tmp_path):
+    output = tmp_path / "output"
+    course = output / "P1" / "C1"
+    ct_dir = write_synthetic_planning_ct(course)
+    write_minimal_course_contract(course)
+    mr_image = course / "MR/series/DICOM/image.dcm"
+    mr_image.parent.mkdir(parents=True)
+    dataset = pydicom.dcmread(ct_dir / "ct_000.dcm")
+    dataset.Modality = "MR"
+    dataset.SOPClassUID = dataset.file_meta.MediaStorageSOPClassUID = pydicom.uid.MRImageStorage
+    dataset.SOPInstanceUID = dataset.file_meta.MediaStorageSOPInstanceUID = pydicom.uid.generate_uid()
+    dataset.SeriesInstanceUID = pydicom.uid.generate_uid()
+    dataset.save_as(mr_image, enforce_file_format=True)
+    source = tmp_path / "source.dcm"
+    source.write_bytes(b"synthetic source")
+    settings, environment = {"fixture": "organized-mr"}, runtime_environment()
+    item = ArtifactItem(
+        output / "_COURSES/.organize-progress/items", "P1/C1",
+        settings, inventory([source]), base=course,
+        code=code_files(*_ORGANIZE_PROGRESS_CODE), environment=environment,
+    )
+    item.source_paths = [str(source)]
+    item.settings = settings
+    item.environment = environment
+    committed = item.commit_artifacts(_organized_artifacts(course))
+    assert "MR/series/DICOM/image.dcm" in committed["artifacts"]
+    _publish_course_progress_marker(course, item)
+    dependency = materialize_stage_dependency(tmp_path / "dependencies", "organize", {"fixture": True})
+    write_stage_completion_sentinel(
+        course, course / ".organized", stage="organize", status="ok",
+        configuration_dependency=dependency,
+    )
+    write_organize_ledger(output, [
+        {"patient": "P1", "course": "C1", "path": str(course), "status": STATUS_VALIDATED},
+    ])
+    return course, item, committed
+
+
+@pytest.mark.parametrize("check", ["progress", "aggregate", "manifest"])
+@pytest.mark.parametrize("paths", [
+    pytest.param((name,), id=Path(name).name) for name in _MR_RADIOMICS_OUTPUTS
+] + [pytest.param(_LATER_OUTPUTS, id="all-later-outputs")])
+def test_organize_accepts_later_stage_outputs(organized_mr_course, paths, check):
+    course, _, committed = organized_mr_course
+    _write_synthetic_outputs(course, paths)
+
+    if check == "progress":
+        assert validate_organized_course_progress(course) == committed
+    elif check == "aggregate":
+        read_sentinel = _aggregate_functions()["_read_sentinel"]
+        error = read_sentinel(course / ".organized", "P1", "C1", {"ok"})
+        assert error is None, error
+    else:
+        result = _validate_organize(course.parent.parent, quarantine_invalid=True, require_completions=True)
+        assert result["invalid_courses"] == []
+        assert result["ledger"]["technical_quarantine_count"] == 0
+        assert [entry["path"] for entry in result["validated_courses"]] == [str(course)]
+        assert (course / ".organized").is_file()
+
+
+def test_organize_omits_preexisting_later_stage_outputs(organized_mr_course):
+    course, _, committed = organized_mr_course
+    _write_synthetic_outputs(course, _LATER_OUTPUTS)
+    assert {path.relative_to(course).as_posix() for path in _organized_artifacts(course)} == set(committed["artifacts"])
+
+
+@pytest.mark.parametrize("directory", ["MR/series/DICOM", "DICOM/CT"])
+@pytest.mark.parametrize("change", ["add", "remove", "replace"])
+def test_organize_rejects_changed_owned_artifacts(organized_mr_course, directory, change):
+    course, item, _ = organized_mr_course
+    existing = next((course / directory).glob("*.dcm"))
+    if change == "add":
+        existing.with_name("new.dcm").write_bytes(b"new synthetic object")
+    elif change == "remove":
+        existing.unlink()
+    else:
+        existing.write_bytes(b"changed synthetic object")
+    with pytest.raises(ValueError, match="Organized course item is missing or stale"):
+        validate_organized_course_progress(course)
+    invalidated = item.cache.root.with_name(item.key + "-invalid")
+    assert invalidated.exists() == (change != "add")
+
+
+@pytest.mark.parametrize("path", ["MR/series/radiomics_mr.xlsx", "MR/radiomics_mr_extra.parquet"])
+def test_organize_checks_paths_resembling_mr_radiomics_outputs(organized_mr_course, path):
+    course, _, _ = organized_mr_course
+    _write_synthetic_outputs(course, [path])
+    with pytest.raises(ValueError, match="Organized course item is missing or stale"):
+        validate_organized_course_progress(course)

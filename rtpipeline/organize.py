@@ -5610,6 +5610,10 @@ def _organized_artifacts(course_dir):
         paths.extend(p for p in (course_dir / name).rglob("*")
                      if p.is_file() and p.suffix != ".age" and "_cropped" not in p.name
                      and not is_operational_path(p.relative_to(course_dir))
+                     # MR radiomics publishes course-level tables and a legacy checkpoint.
+                     and not (name == "MR" and p.parent == course_dir / name
+                              and p.name in {"radiomics_mr.xlsx", "radiomics_mr.parquet",
+                                             "radiomics_mr_checkpoint.parquet"})
                      # The NIfTI of an MR series is not organize's alone: where organize's
                      # best-effort conversion left none, the segmentation stage writes it
                      # (segmentation.py, MR series of a course). Counted here, that later
