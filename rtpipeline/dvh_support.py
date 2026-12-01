@@ -25,11 +25,9 @@ def _trapezoid(y, x):
 
 
 def sha256_file(path):
-    digest = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(block)
-    return digest.hexdigest()
+    from .digest_cache import file_sha256
+
+    return file_sha256(Path(path))
 
 
 def grid_identity(image):

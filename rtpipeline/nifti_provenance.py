@@ -45,15 +45,13 @@ def nifti_geometry(nifti_path: Path) -> dict[str, Any]:
 
 def content_hash_matches(nifti_path: Path, metadata: Mapping[str, Any]) -> bool:
     """Require cached bytes to match their publication's recorded digest."""
+    from .digest_cache import file_sha256
+
     recorded = metadata.get("nifti_sha256")
     if not isinstance(recorded, str) or len(recorded) != 64:
         return False
     try:
-        digest = hashlib.sha256()
-        with nifti_path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest() == recorded
+        return file_sha256(nifti_path) == recorded
     except OSError:
         return False
 

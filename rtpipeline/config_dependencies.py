@@ -91,7 +91,9 @@ def file_content_or_absent(path: Optional[Path]) -> dict[str, Any]:
     candidate = Path(path)
     if not candidate.is_file():
         return {"state": "absent"}
-    digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+    from .digest_cache import file_sha256
+
+    digest = file_sha256(candidate)
     return {"state": "present", "sha256": digest}
 
 

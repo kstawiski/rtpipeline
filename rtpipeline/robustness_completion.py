@@ -95,11 +95,9 @@ class RobustnessCompletionReceipt:
 
 
 def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    from .digest_cache import file_sha256
+
+    return file_sha256(Path(path))
 
 
 def robustness_completion_sentinel_path(course_dir: Path) -> Path:

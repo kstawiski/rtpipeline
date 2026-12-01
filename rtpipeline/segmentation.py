@@ -1657,11 +1657,9 @@ def record_segmentation_resume_decision(
 
 
 def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    from .digest_cache import file_sha256
+
+    return file_sha256(Path(path))
 
 
 def _image_geometry(image: Any) -> dict[str, tuple[float, ...] | tuple[int, ...]]:

@@ -240,11 +240,9 @@ def content_sha256(value: Any) -> str:
 
 
 def file_sha256(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for block in iter(lambda: handle.read(chunk_size), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    from .digest_cache import file_sha256 as _cached_file_sha256
+
+    return _cached_file_sha256(Path(path), chunk_size=chunk_size)
 
 
 def _safe_package_version(distribution_name: str) -> str:

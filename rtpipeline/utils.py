@@ -634,23 +634,16 @@ def get(ds: FileDataset, tag: int | tuple[int, int] | str, default: Any = None) 
 
 def file_md5(path: str | Path, chunk: int = 1 << 20) -> str:
     """Compute MD5 checksum of a file. Use file_sha256 for security-sensitive operations."""
-    h = hashlib.md5(usedforsecurity=False)
-    with open(path, "rb") as f:
-        while True:
-            b = f.read(chunk)
-            if not b:
-                break
-            h.update(b)
-    return h.hexdigest()
+    from .digest_cache import file_md5 as _cached_file_md5
+
+    return _cached_file_md5(path, chunk_size=chunk)
 
 
 def file_sha256(path: str | Path, chunk: int = 1 << 20) -> str:
     """Compute SHA-256 checksum of a file. Preferred over MD5 for security-sensitive operations."""
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for b in iter(lambda: f.read(chunk), b""):
-            h.update(b)
-    return h.hexdigest()
+    from .digest_cache import file_sha256 as _cached_file_sha256
+
+    return _cached_file_sha256(path, chunk_size=chunk)
 
 
 def ensure_dir(p: Path) -> None:

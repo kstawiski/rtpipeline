@@ -555,11 +555,9 @@ class DICOMValidator:
 
 def calculate_file_checksum(file_path: Path) -> str:
     """Calculate SHA256 checksum of a file."""
-    sha256_hash = hashlib.sha256()
-    with open(file_path, "rb") as f:
-        for chunk in iter(lambda: f.read(4096), b""):
-            sha256_hash.update(chunk)
-    return sha256_hash.hexdigest()
+    from .digest_cache import file_sha256
+
+    return file_sha256(file_path, chunk_size=4096)
 
 
 def validate_segmentation_volumes(course_dir: Path) -> Dict[str, Any]:

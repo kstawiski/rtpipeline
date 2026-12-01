@@ -44,7 +44,9 @@ def _number(ds, key):
 
 
 def _sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    from .digest_cache import file_sha256
+
+    return file_sha256(Path(path))
 
 
 def source_scope_fingerprint(root, patient_ids=None):

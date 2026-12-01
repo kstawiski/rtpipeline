@@ -231,16 +231,14 @@ def _date_value(value: object) -> date | None:
 
 
 def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
+    from .digest_cache import file_sha256
+
     try:
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
+        return file_sha256(path)
     except OSError as exc:
         raise ClinicalPrescriptionSourceError(
             f"cannot hash configured clinical prescription source {path}: {exc}"
         ) from exc
-    return digest.hexdigest()
 
 
 def load_kopernik_treatment_records(
