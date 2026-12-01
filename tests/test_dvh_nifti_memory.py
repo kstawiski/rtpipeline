@@ -250,6 +250,34 @@ def test_boxed_margin_matches_full_ct_at_cutoff(distance, solid):
     np.testing.assert_array_equal(actual, np.moveaxis(expected, -1, 0))
 
 
+def test_packed_mask_round_trips_yxz_memory_layout():
+    mask_yxz = np.arange(18).reshape(1, 9, 2) % 7 != 0
+    mask_zyx = np.moveaxis(mask_yxz, -1, 0)
+    assert not np.packbits(mask_zyx, axis=-1).flags.c_contiguous
+    with SpooledTemporaryFile(max_size=1) as spool:
+        packed = PackedMask.write(mask_box(mask_zyx), mask_zyx, spool)
+        np.testing.assert_array_equal(packed.unpack(), mask_zyx)
+
+
+def test_extreme_spacing_defers_to_full_grid_edt():
+    mask = np.zeros((9, 11, 13), dtype=bool)
+    mask[3:5, 4:6, 5:7] = True
+    spacing = (1.e-180, 1.e-180, 1.e-180)
+    margin = MarginConfig(uniform_mm=1.e-190)
+    config = CustomStructureConfig("expanded", "union", ["source"], margin)
+    expected = CustomStructureProcessor(spacing).process_custom_structure(
+        config, {"source": np.moveaxis(mask, 0, -1)})
+    with SpooledTemporaryFile() as spool:
+        box = mask_box(mask)
+        processor = NiftiCustomStructureProcessor(spacing, mask.shape, spool)
+        processor.custom_configs.append(config)
+        result = processor.build_masks({"source": PackedMask.write(box, mask[box], spool)})["expanded"]
+        actual = np.zeros(mask.shape, dtype=bool)
+        actual[result.box] = result.unpack()
+    assert np.all(expected)
+    np.testing.assert_array_equal(actual, np.moveaxis(expected, -1, 0))
+
+
 def test_nifti_peak_does_not_track_automatic_mask_count(tmp_path):
     shape = (48, 96, 96)
     course, ct, rd, dose = make_course(tmp_path, shape, dose_shape=(5, 7, 8))

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import ceil, isfinite
+from math import ceil, isfinite, sqrt
 from typing import BinaryIO, Callable
 
 import numpy as np
@@ -12,6 +12,8 @@ from .custom_structures import CustomStructureProcessor
 
 
 SPOOL_LIMIT_BYTES = 16 * 1024**2
+_MIN_EDT_SPACING = sqrt(np.finfo(np.float64).tiny)
+_MAX_EDT_SPAN = sqrt(np.finfo(np.float64).max / 3)
 MaskBox = tuple[slice, slice, slice]
 
 
@@ -48,7 +50,7 @@ class PackedMask:
     def write(cls, box: MaskBox, mask: np.ndarray, spool: BinaryIO) -> PackedMask:
         packed = np.packbits(mask.astype(bool, copy=False), axis=-1)
         offset = spool.seek(0, 2)
-        spool.write(packed)
+        spool.write(np.ascontiguousarray(packed))
         return cls(box, spool, offset)
 
     def any(self, axis=None, out=None):
@@ -142,7 +144,10 @@ class NiftiCustomStructureProcessor(CustomStructureProcessor):
         # edge. An all-foreground CT keeps SciPy's full-grid behavior.
         spacing = self.spacing[::-1]
         if (not isfinite(distance)
-                or any(not isfinite(step) or not step > 0 for step in spacing)):
+                or any(not (_MIN_EDT_SPACING <= step <= _MAX_EDT_SPAN / length)
+                       for length, step in zip(self.ct_shape, spacing))):
+            # Preserve the full-grid result if squared distances can underflow
+            # or overflow in the underlying transform.
             halo = self.ct_shape
         else:
             halo = tuple(ceil(min(length, abs(distance) / step)) + 1
