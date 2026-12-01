@@ -34,7 +34,7 @@ def test_startup_estimate_uses_actual_ct_and_dose_dimensions(tmp_path, caplog):
 
 
 def test_estimate_covers_concurrent_alignment_with_more_ct_than_dose_frames():
-    # AGY measured 4,370,720 KiB with twelve workers and a five-frame
+    # A measured peak of 4,370,720 KiB with twelve workers and a five-frame
     # RTDOSE interpolated to contours on 150 distinct CT planes.
     ct_size, dose_size, workers = (64, 64, 150), (512, 512, 5), 12
     assert estimate_dvh_peak_bytes(ct_size, dose_size, workers) >= 4_370_720 * 1024
