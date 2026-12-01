@@ -14,6 +14,7 @@ from .rtstruct_geometry import (
     rtstruct_contours_to_mask,
     rtstruct_roi_entries,
     rtstruct_roi_mask,
+    rtstruct_roi_number,
     rtutils_requires_geometry_adapter,
 )
 from .utils import mask_is_cropped
@@ -91,12 +92,18 @@ def roi_is_cropped(builder, name, number):
     from rt_utils import ds_helper, image_helper
 
     method = getattr(getattr(builder, "get_roi_mask_by_name", None), "__func__", None)
-    if not _is_native_mask_reader(method) or getattr(builder, "get_roi_mask_by_number", None) is not None:
+    if (not _is_native_mask_reader(method)
+            or getattr(builder, "get_roi_mask_by_number", None) is not None
+            or not hasattr(getattr(builder, "ds", None), "StructureSetROISequence")):
         return mask_is_cropped(rtstruct_roi_mask(builder, name, roi_number=number))
 
     entries = dict(rtstruct_roi_entries(builder))
-    if number not in entries or entries[number].strip().casefold() != name.strip().casefold():
-        return False
+    number = rtstruct_roi_number(builder, name) if number is None else int(number)
+    if (number is None or number not in entries
+            or (name is not None and entries[number].strip().casefold() != str(name).strip().casefold())):
+        # Let the full-mask API report its identity errors and handle legacy
+        # declarations whose number is absent.
+        return mask_is_cropped(rtstruct_roi_mask(builder, name, roi_number=number))
     contours = ds_helper.get_contour_sequence_by_roi_number(builder.ds, number)
     series = builder.series_data
     adapter = rtutils_requires_geometry_adapter(series)

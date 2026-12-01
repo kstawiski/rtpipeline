@@ -12,7 +12,7 @@ import pytest
 from rt_utils import RTStruct, image_helper
 
 from rtpipeline import dvh_rtstruct_crop as crop
-from rtpipeline.rtstruct_geometry import rtstruct_roi_mask
+from rtpipeline.rtstruct_geometry import ROIIdentityError, rtstruct_roi_mask
 from rtpipeline.utils import mask_is_cropped
 from robustness_prep_fixture import write_ct
 
@@ -107,7 +107,26 @@ def test_rtstruct_crop_matches_full_volume_and_uses_slice_workspaces(adapter, po
     monkeypatch.setattr(image_helper, "create_empty_series_mask", no_volume)
     monkeypatch.setattr(crop, "rtstruct_contours_to_mask", only_one_slice)
     assert crop.roi_is_cropped(builder, name, 17) == expected
-    assert crop.roi_is_cropped(builder, "different name", 17) is False
+
+
+@pytest.mark.parametrize("name,number", [
+    ("Test ROI", "17"), ("Test ROI", None), (None, "17"),
+])
+def test_rtstruct_crop_normalizes_roi_identity_like_full_mask(name, number):
+    series = _series(False)
+    builder = _builder(series, [_contour(series[0], _box(2, 2, 6, 6))])
+    assert mask_is_cropped(rtstruct_roi_mask(builder, name, roi_number=number))
+    assert crop.roi_is_cropped(builder, name, number)
+
+
+@pytest.mark.parametrize("name,number", [("Other ROI", 17), ("Test ROI", "18")])
+def test_rtstruct_crop_raises_the_full_mask_identity_error(name, number):
+    builder = _builder(_series(False), [])
+    with pytest.raises(ROIIdentityError) as expected:
+        rtstruct_roi_mask(builder, name, roi_number=number)
+    with pytest.raises(ROIIdentityError) as actual:
+        crop.roi_is_cropped(builder, name, number)
+    assert str(actual.value) == str(expected.value)
 
 
 def test_rtstruct_crop_does_not_hide_a_late_rasterizer_failure():

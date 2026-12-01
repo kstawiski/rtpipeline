@@ -320,3 +320,84 @@ def test_nifti_peak_growth_is_bounded_by_covered_curves(tmp_path):
     allowance = dvh._DVH_CURVE_BYTES_PER_BIN_ROI * large_bins * (80 - 10) + 8 * 1024**2
     print(f"Allocation peaks: {small}, {large} bytes. Bins per ROI: {large_bins}. Allowance: {allowance}.")
     assert large - small <= allowance, (small, large, allowance)
+
+
+@pytest.mark.parametrize("spacing,margin_mm", [
+    ((1.e-110, 1.e-110, 1.e-110), -1.5e-110),
+    ((1.e-120, 1.e-120, 1.e-120), -1.5e-120),
+    ((1.e-150, 1.e-150, 1.e-150), -1.5e-150),
+    ((1.e-110, 1.e-110, 1.), -2.5e-110),
+])
+def test_margin_erosion_matches_full_grid_at_edt_underflow_spacings(spacing, margin_mm):
+    mask = np.zeros((20, 20, 20), dtype=bool)
+    mask[:10, :10, :10] = True
+    mask[0, 5, 2] = False
+    config = CustomStructureConfig("derived", "union", ["src"], MarginConfig(uniform_mm=margin_mm))
+    expected = CustomStructureProcessor(spacing).process_custom_structure(
+        config, {"src": np.moveaxis(mask, 0, -1)},
+    )
+    with SpooledTemporaryFile() as spool:
+        box = mask_box(mask)
+        processor = NiftiCustomStructureProcessor(spacing, mask.shape, spool)
+        processor.custom_configs.append(config)
+        packed = processor.build_masks({"src": PackedMask.write(box, mask[box], spool)})["derived"]
+        actual = np.zeros_like(mask)
+        actual[packed.box] = packed.unpack()
+    np.testing.assert_array_equal(actual, np.moveaxis(expected, -1, 0))
+
+
+@pytest.mark.parametrize("ct_shape,spacing,full_grid", [
+    ((9, 9, 9), (.001, 1., 1.), False),
+    ((9, 9, 9), (.00099, 1., 1.), True),
+    ((9, 9, 9), (1000., 1., 1.), False),
+    ((9, 9, 9), (1000.01, 1., 1.), True),
+    ((1001, 9, 9), (1., 1., 1000.), False),
+    ((1002, 9, 9), (1., 1., 1000.), True),
+])
+def test_margin_uses_physical_spacing_and_span_bounds(ct_shape, spacing, full_grid, monkeypatch):
+    called_with = []
+    full_grid_edt = CustomStructureProcessor.apply_margin
+
+    def record(self, mask, margin):
+        called_with.append(mask.shape)
+        return full_grid_edt(self, mask, margin)
+
+    monkeypatch.setattr(CustomStructureProcessor, "apply_margin", record)
+    mask = np.zeros(ct_shape, dtype=bool)
+    mask[4, 4, 4] = True
+    config = CustomStructureConfig("derived", "union", ["src"], MarginConfig(uniform_mm=.0005))
+    with SpooledTemporaryFile() as spool:
+        box = mask_box(mask)
+        processor = NiftiCustomStructureProcessor(spacing, ct_shape, spool)
+        processor.custom_configs.append(config)
+        assert "derived" in processor.build_masks({"src": PackedMask.write(box, mask[box], spool)})
+    assert len(called_with) == 1
+    assert (called_with[0] == (ct_shape[1], ct_shape[2], ct_shape[0])) is full_grid
+
+
+@pytest.mark.parametrize("margin_mm", [-1.5, 2.5])
+def test_direct_margin_of_empty_mask_matches_base(margin_mm):
+    mask = np.zeros((9, 11, 13), dtype=bool)
+    spacing = (.9, 1.1, 2.1)
+    margin = MarginConfig(uniform_mm=margin_mm)
+    expected = CustomStructureProcessor(spacing).apply_margin(np.moveaxis(mask, 0, -1), margin)
+    with SpooledTemporaryFile() as spool:
+        processor = NiftiCustomStructureProcessor(spacing, mask.shape, spool)
+        actual = processor.apply_margin(mask, margin)
+    assert actual.dtype == expected.dtype
+    np.testing.assert_array_equal(actual, np.moveaxis(expected, -1, 0))
+
+
+def test_build_masks_clears_outcomes_for_reused_processor():
+    mask = np.ones((3, 3, 3), dtype=bool)
+    with SpooledTemporaryFile() as spool:
+        processor = NiftiCustomStructureProcessor((1., 1., 1.), mask.shape, spool)
+        processor.custom_configs.append(CustomStructureConfig("derived", "union", ["src", "missing"]))
+        available = {"src": PackedMask.write(mask_box(mask), mask, spool)}
+        assert "derived" in processor.build_masks(available)
+        assert processor.partial_structures == {"derived": ["missing"]}
+        assert processor.structure_outcomes["derived"]["status"] == "generated_partial"
+        processor.custom_configs.clear()
+        assert processor.build_masks({}) == {}
+        assert processor.partial_structures == {}
+        assert processor.structure_outcomes == {}

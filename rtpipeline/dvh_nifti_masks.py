@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import ceil, isfinite, sqrt
+from math import ceil, isfinite
 from typing import BinaryIO, Callable
 
 import numpy as np
@@ -12,8 +12,9 @@ from .custom_structures import CustomStructureProcessor
 
 
 SPOOL_LIMIT_BYTES = 16 * 1024**2
-_MIN_EDT_SPACING = sqrt(np.finfo(np.float64).tiny)
-_MAX_EDT_SPAN = sqrt(np.finfo(np.float64).max / 3)
+_MIN_EDT_SPACING_MM = 1e-3
+_MAX_EDT_SPACING_MM = 1e3
+_MAX_EDT_SPAN_MM = 1e6
 MaskBox = tuple[slice, slice, slice]
 
 
@@ -83,6 +84,8 @@ class NiftiCustomStructureProcessor(CustomStructureProcessor):
                                             for alias in self._alias_candidates(name))}
 
     def build_masks(self, available_masks):
+        self.partial_structures.clear()
+        self.structure_outcomes.clear()
         masks = {}
         for config in self.custom_configs:
             mask = self.process_custom_structure(config, available_masks)
@@ -135,7 +138,11 @@ class NiftiCustomStructureProcessor(CustomStructureProcessor):
         if distance == 0:
             return mask
 
-        tight = mask_box(mask, self._box)
+        tight = mask_box(mask, getattr(self, "_box", None))
+        if tight is None:
+            result = super().apply_margin(np.moveaxis(mask, 0, -1), margin)
+            return np.moveaxis(result, -1, 0)
+
         # Dilation retains every foreground site and includes every voxel that
         # can reach one within the margin. Erosion only changes foreground
         # with a background site within the margin. The halo retains all such
@@ -144,10 +151,11 @@ class NiftiCustomStructureProcessor(CustomStructureProcessor):
         # edge. An all-foreground CT keeps SciPy's full-grid behavior.
         spacing = self.spacing[::-1]
         if (not isfinite(distance)
-                or any(not (_MIN_EDT_SPACING <= step <= _MAX_EDT_SPAN / length)
+                or any(not (_MIN_EDT_SPACING_MM <= step <= _MAX_EDT_SPACING_MM
+                            and (length - 1) * step <= _MAX_EDT_SPAN_MM)
                        for length, step in zip(self.ct_shape, spacing))):
-            # Preserve the full-grid result if squared distances can underflow
-            # or overflow in the underlying transform.
+            # Outside physical spacing and span bounds, retain the full-grid
+            # transform's floating-point behaviour.
             halo = self.ct_shape
         else:
             halo = tuple(ceil(min(length, abs(distance) / step)) + 1
