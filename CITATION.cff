@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: >-
-  Cite RTpipeline 3.0.10 by version and by the DOI archived for the v3.0.10
-  tag, and report the immutable git commit or container digest. Cite TotalSegmentator,
+  RTpipeline 3.0.10 is a published release. Cite it by version and by the DOI
+  archived for the v3.0.10 tag, and report the immutable git commit or container digest. Cite TotalSegmentator,
   PyRadiomics and, for imported structures, RTsegmentator and each segmentation
   model as well.
 title: "RTpipeline: Automated Radiotherapy DICOM Processing Pipeline"
