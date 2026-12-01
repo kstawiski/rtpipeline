@@ -84,6 +84,7 @@ CACHE_MODE_ENV = "RTPIPELINE_DIGEST_CACHE"
 
 RACY_WINDOW_NS = 3_000_000_000
 CLOCK_CALIBRATION_INTERVAL_NS = 60_000_000_000
+CLOCK_STEP_THRESHOLD_NS = 500_000_000
 DEFAULT_CHUNK_SIZE = 1024 * 1024
 
 # Allowlist of filesystem types whose st_ctime is kernel- or server-maintained
@@ -453,7 +454,7 @@ class _DigestCacheStore:
         self._writer_name: str | None = None
         self._writer_dev: int | None = None
         self._fs_clock_delta_ns: int | None = None
-        self._fs_clock_measured_mono_ns: int | None = None
+        self._fs_clock_measured_at_ns: tuple[int, int] | None = None
         self._writer_disabled = False
 
     def _reset_in_child_no_lock(self) -> None:
@@ -472,7 +473,7 @@ class _DigestCacheStore:
         self._writer_name = None
         self._writer_dev = None
         self._fs_clock_delta_ns = None
-        self._fs_clock_measured_mono_ns = None
+        self._fs_clock_measured_at_ns = None
         self._writer_disabled = False
 
     def _ensure_fs_checked_locked(self) -> bool:
@@ -689,10 +690,14 @@ class _DigestCacheStore:
                 return None
             return self._index.get(key)
 
-    def _clock_offset_is_stale_locked(self) -> bool:
-        if self._fs_clock_measured_mono_ns is None:
+    def _clock_offset_is_stale_locked(self, wall_now_ns: int) -> bool:
+        if self._fs_clock_measured_at_ns is None:
             return True
-        return (_monotonic_ns() - self._fs_clock_measured_mono_ns) >= CLOCK_CALIBRATION_INTERVAL_NS
+        measured_wall_ns, measured_mono_ns = self._fs_clock_measured_at_ns
+        elapsed_mono_ns = _monotonic_ns() - measured_mono_ns
+        elapsed_wall_ns = wall_now_ns - measured_wall_ns
+        return (elapsed_mono_ns >= CLOCK_CALIBRATION_INTERVAL_NS
+                or abs(elapsed_wall_ns - elapsed_mono_ns) > CLOCK_STEP_THRESHOLD_NS)
 
     def _measure_clock_offset_locked(self) -> bool:
         if not self._ensure_fs_checked_locked() or self._cache_dev is None:
@@ -708,14 +713,14 @@ class _DigestCacheStore:
                 continue
             except OSError:
                 self._fs_clock_delta_ns = None
-                self._fs_clock_measured_mono_ns = _monotonic_ns()
+                self._fs_clock_measured_at_ns = (_time_ns(), _monotonic_ns())
                 return False
-            cli_after_ns = _time_ns()
+            measured_at = (_time_ns(), _monotonic_ns())
             try:
                 ps = os.fstat(fd)
             except OSError:
                 self._fs_clock_delta_ns = None
-                self._fs_clock_measured_mono_ns = _monotonic_ns()
+                self._fs_clock_measured_at_ns = (_time_ns(), _monotonic_ns())
                 return False
             finally:
                 try:
@@ -728,17 +733,17 @@ class _DigestCacheStore:
                     pass
             if int(ps.st_dev) != self._cache_dev:
                 self._fs_clock_delta_ns = None
-                self._fs_clock_measured_mono_ns = _monotonic_ns()
+                self._fs_clock_measured_at_ns = (_time_ns(), _monotonic_ns())
                 self._close_writer_locked()
                 self._writer_name = None
                 self._writer_disabled = True
                 return False
             fs_ts_ns = ps.st_mtime_ns if ps.st_mtime_ns <= ps.st_ctime_ns else ps.st_ctime_ns
-            self._fs_clock_delta_ns = fs_ts_ns - cli_after_ns
-            self._fs_clock_measured_mono_ns = _monotonic_ns()
+            self._fs_clock_delta_ns = fs_ts_ns - measured_at[0]
+            self._fs_clock_measured_at_ns = measured_at
             return True
         self._fs_clock_delta_ns = None
-        self._fs_clock_measured_mono_ns = _monotonic_ns()
+        self._fs_clock_measured_at_ns = (_time_ns(), _monotonic_ns())
         return False
 
     def _ensure_writer_locked(self) -> bool:
@@ -764,7 +769,7 @@ class _DigestCacheStore:
                 continue
             except OSError:
                 return False
-            cli_after_ns = _time_ns()
+            measured_at = (_time_ns(), _monotonic_ns())
             try:
                 ws = os.fstat(fd)
             except OSError:
@@ -792,8 +797,8 @@ class _DigestCacheStore:
             self._writer_name = name
             self._writer_dev = int(ws.st_dev)
             fs_ts_ns = ws.st_mtime_ns if ws.st_mtime_ns <= ws.st_ctime_ns else ws.st_ctime_ns
-            self._fs_clock_delta_ns = fs_ts_ns - cli_after_ns
-            self._fs_clock_measured_mono_ns = _monotonic_ns()
+            self._fs_clock_delta_ns = fs_ts_ns - measured_at[0]
+            self._fs_clock_measured_at_ns = measured_at
             self._shards[name] = _ShardState(
                 ino=ws.st_ino,
                 valid_offset=0,
@@ -834,18 +839,21 @@ class _DigestCacheStore:
             if not self._ensure_writer_locked():
                 return False
 
-            if not just_opened and self._clock_offset_is_stale_locked():
+            wall_now_ns = _time_ns()
+            if not just_opened and self._clock_offset_is_stale_locked(wall_now_ns):
                 if not self._measure_clock_offset_locked():
                     return False
+                wall_now_ns = _time_ns()
 
             if self._fs_clock_delta_ns is None or int(st.st_dev) != self._writer_dev:
                 return False
 
             # Same-filesystem conservative check using server-stamped creation time.
+            # After a backward wall-clock step, the read timestamps can be newer.
             if _is_racy(
                 st.st_mtime_ns,
                 st.st_ctime_ns,
-                client_now_ns=client_now_ns,
+                client_now_ns=min(client_now_ns, wall_now_ns),
                 fs_clock_delta_ns=self._fs_clock_delta_ns,
             ):
                 return False

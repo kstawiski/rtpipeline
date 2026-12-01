@@ -1431,15 +1431,18 @@ def test_clock_offset_remeasured_every_60s_when_storing(
     assert probe_opens == 0
     assert counter.calls == 1
 
-    # t = 59 s (< 60 s): storing f1 does NOT re-measure
-    mono_now[0] = 59 * sec
+    # At 59 s, a 0.5 s wall/monotonic difference does not trigger a probe.
+    mono_now[0] += 59 * sec
+    client_now[0] += 59 * sec + sec // 2
+    server_now[0] += 59 * sec
     p1, ino1, _, exp1 = files[1]
     assert digest_cache.file_sha256(p1) == exp1
     assert probe_opens == 0
     assert counter.calls == 2
 
     # t = 61 s (>= 60 s): cache hit on f0 does NOT re-measure
-    mono_now[0] = 61 * sec
+    mono_now[0] += 2 * sec
+    client_now[0] += 2 * sec
     assert digest_cache.file_sha256(p0) == exp0
     assert probe_opens == 0
     assert counter.calls == 2
@@ -1458,10 +1461,81 @@ def test_clock_offset_remeasured_every_60s_when_storing(
 
     # Next store attempt 1 s later (t = 62 s): f2 was NOT stored (miss -> counter increments),
     # and re-measurement is rate-limited to at most once every 60 s (probe_opens stays 1).
-    mono_now[0] = 62 * sec
+    mono_now[0] += sec
+    client_now[0] += sec
+    server_now[0] += sec
     assert digest_cache.file_sha256(p2) == exp2
     assert counter.calls == 4
     assert probe_opens == 1
+
+
+@pytest.mark.parametrize("probe_fails", [False, True], ids=["recalibrated", "probe-fails"])
+def test_wall_clock_step_never_caches_same_tick_rewrite(tmp_path, monkeypatch, probe_fails):
+    second = 1_000_000_000
+    wall_ns = server_ns = 1000 * second
+    mono_ns = 100 * second
+    cache_dir = tmp_path / "cache"
+    seed = tmp_path / "seed.bin"
+    seed.write_bytes(b"calibrate")
+    target = tmp_path / "target.bin"
+    target.touch()
+    target_ino = target.stat().st_ino
+    seed_ino = seed.stat().st_ino
+    dev = target.stat().st_dev
+    cache_fds = set()
+    probes = 0
+    real_open, real_close, real_fstat = os.open, os.close, os.fstat
+
+    def tracking_open(path, flags, *args, **kwargs):
+        nonlocal probes
+        in_cache = Path(path).parent == cache_dir
+        if in_cache and Path(path).name.startswith(".clockprobe-"):
+            probes += 1
+            if probe_fails:
+                raise OSError("filesystem clock probe failed")
+        fd = real_open(path, flags, *args, **kwargs)
+        if in_cache:
+            cache_fds.add(fd)
+        return fd
+
+    def tracking_close(fd):
+        cache_fds.discard(fd)
+        return real_close(fd)
+
+    def coarse_fstat(fd):
+        st = real_fstat(fd)
+        if fd in cache_fds or (st.st_dev == dev and st.st_ino == target_ino):
+            ts = server_ns
+        elif st.st_dev == dev and st.st_ino == seed_ino:
+            ts = 990 * second
+        else:
+            return st
+        return _clone_stat_result(st, st_mtime_ns=ts, st_ctime_ns=ts)
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "close", tracking_close)
+    monkeypatch.setattr(os, "fstat", coarse_fstat)
+    monkeypatch.setattr(digest_cache, "_time_ns", lambda: wall_ns)
+    monkeypatch.setattr(digest_cache, "_monotonic_ns", lambda: mono_ns)
+    monkeypatch.setattr(digest_cache, "_read_mountinfo",
+                        lambda: _make_mountinfo_for_device(dev, "nfs"))
+    monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cache_dir))
+    counter = _ReadCounter(monkeypatch)
+
+    assert digest_cache.file_sha256(seed) == _direct_sha256(seed)
+    assert digest_cache.file_sha256(seed) == _direct_sha256(seed)
+    assert counter.calls == 1 and probes == 0
+
+    mono_ns += 10 * second
+    server_ns += 10 * second
+    wall_ns += 15 * second
+    target.write_bytes(b"AAAA")
+    assert digest_cache.file_sha256(target) == _direct_sha256(target)
+    with target.open("r+b") as stream:
+        stream.write(b"BBBB")
+    assert digest_cache.file_sha256(target) == _direct_sha256(target)
+    assert counter.calls == 3 and probes == 1
+    assert not list(cache_dir.glob(".clockprobe-*"))
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork unavailable")
