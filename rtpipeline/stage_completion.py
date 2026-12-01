@@ -197,6 +197,8 @@ _STAGE_DEFINITIONS: dict[str, StageDefinition] = {
         code_sources=(
             *_COMMON_CODE_SOURCES,
             "dvh.py",
+            "dvh_nifti_masks.py",
+            "dvh_rtstruct_crop.py",
             "rtstruct_geometry.py",
             "dvh_support.py",
             "dvh_rotation.py",

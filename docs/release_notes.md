@@ -5,9 +5,9 @@
 ## 3.0.10 — 2026-12-01
 
 This is the first published release since 3.0.6. It includes the changes of 3.0.7,
-3.0.8 and 3.0.9, listed below. Measured values are the same as in 3.0.9. The DVH
-stage and the governed custom-structure builder record new code identities, so the
-workflow recomputes their outputs after an upgrade.
+3.0.8 and 3.0.9, listed below. Measured values are the same as in 3.0.9. DVH
+outputs, `RS_custom.dcm` and robustness results are bound to the code that produces
+them, and that code changed, so the workflow recomputes them after an upgrade.
 
 ### Memory
 
@@ -16,14 +16,17 @@ workflow recomputes their outputs after an upgrade.
   them; with about 120 masks on a 512 × 512 × 300 CT the masks alone took about
   9 GiB, and one study host ran out of memory. Custom structures are now built from
   compact copies of only the source structures their configuration names. On a
-  synthetic course of that size the stage peaks at about 5 GiB, independent of the
-  number of structures. DVH rows, their order and every value, the DVH curves, the
-  derived masks and `RS_custom.dcm` are byte-identical to 3.0.9.
-- The governed `RS_custom.dcm` builder rasterizes only the source structures the
-  configuration names and builds one custom structure at a time.
-- The DVH stage logs an upper estimate of its peak memory at the start of each
-  course, from the CT and dose grid sizes, the ROI thread count and the number of
-  candidate structures.
+  synthetic course of that size the stage peaks at about 5 GiB. Mask memory no longer
+  grows with the number of structures; the DVH curves still take about 2 to 5 MiB per
+  structure at clinical doses. DVH rows, their order and every value, the DVH curves,
+  the derived masks and `RS_custom.dcm` are byte-identical to 3.0.9.
+- The governed `RS_custom.dcm` builder no longer keeps a full-size mask of every
+  structure: it keeps only the source structures the configuration names and builds
+  one custom structure at a time.
+- At the start of each course the DVH stage logs an estimate of its peak memory, from
+  the CT and dose grid sizes, the maximum dose, the ROI thread count and the number
+  of candidate structures. It assumes contours lie on CT planes and is a guide for
+  sizing hosts, not a limit.
 
 ### Repeated validation
 

@@ -112,7 +112,7 @@ def test_rs_custom_publication_matches_27f4ad1(custom_course, base_auto, monkeyp
         manual = None
 
     source_path = "rtpipeline/custom_structures_rtstruct.py"
-    baseline = ModuleType("rtpipeline._ws624_rs_custom_baseline")
+    baseline = ModuleType("rtpipeline._rs_custom_baseline")
     baseline.__file__ = str(_ROOT / source_path)
     raw = subprocess.check_output(["git", "show", f"{_BASE}:{source_path}"], cwd=_ROOT)
     exec(compile(raw, baseline.__file__, "exec"), baseline.__dict__)

@@ -1,4 +1,4 @@
-"""Reproduce the WS624-P2 synthetic, per-course DVH memory measurements.
+"""Reproduce the synthetic, per-course DVH memory measurements of release 3.0.10.
 
 With the repository on PYTHONPATH, prepare one catalog at each CT scale.
 Run the benchmark using the selected checkout on PYTHONPATH and "sample"

@@ -1,4 +1,4 @@
-"""Tests for rtpipeline.digest_cache (WS624-P4)."""
+"""Tests for rtpipeline.digest_cache."""
 from __future__ import annotations
 
 import hashlib

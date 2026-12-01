@@ -215,7 +215,7 @@ Shared configs and versioned artifacts make consistent local processing operatio
 If you use RTpipeline in your research, cite the software itself:
 
 ```bibtex
-@software{rtpipeline_3_0_5,
+@software{rtpipeline_3_0_10,
   title = {RTpipeline: Automated Radiotherapy DICOM Processing Pipeline},
   author = {Stawiski, Konrad},
   version = {3.0.10},

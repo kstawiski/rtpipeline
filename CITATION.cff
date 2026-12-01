@@ -7,6 +7,7 @@ message: >-
 title: "RTpipeline: Automated Radiotherapy DICOM Processing Pipeline"
 type: software
 version: 3.0.10
+date-released: "2026-12-01"
 license: MIT
 authors:
 - family-names: Stawiski

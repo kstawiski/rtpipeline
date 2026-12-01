@@ -5,7 +5,7 @@ Cite the RTpipeline version you used and its archived release DOI when available
 the machine-readable metadata; GitHub's "Cite this repository" button formats it.
 
 ```bibtex
-@software{rtpipeline_3_0_5,
+@software{rtpipeline_3_0_10,
   title = {RTpipeline: Automated Radiotherapy DICOM Processing Pipeline},
   author = {Stawiski, Konrad},
   version = {3.0.10},
