@@ -18,7 +18,8 @@ import dvh_plan_target_fixtures as fx
 from test_dvh_nifti_memory import capture_mask_spools, make_course, write_mask
 
 
-_BASE = "27f4ad1c27be5a2c62416fdf73b4d2b8a677b237"
+# RTpipeline 3.0.9, whose governed builder held every mask at full size.
+_BASE = "7b1f4c088b22e8f42d47c67a863de41302edcfc9"
 _ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -104,7 +105,7 @@ def _build(module, course, manual, auto, config):
 
 @pytest.mark.parametrize("custom_course", [48, 50], indirect=True, ids=["native", "adapter"])
 @pytest.mark.parametrize("base_auto", [False, True], ids=["manual-base", "auto-base"])
-def test_rs_custom_publication_matches_27f4ad1(custom_course, base_auto, monkeypatch, caplog):
+def test_rs_custom_publication_matches_3_0_9(custom_course, base_auto, monkeypatch, caplog):
     course, manual, auto, config = custom_course
     if base_auto:
         current = custom.load_course_contract(course)
