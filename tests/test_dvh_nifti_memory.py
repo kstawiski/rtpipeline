@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gc
+import hashlib
+import os
 import json
 from tempfile import SpooledTemporaryFile
 import tracemalloc
@@ -198,6 +200,58 @@ def test_rows_publications_and_sample_order_match_7b1f4c0(tmp_path, monkeypatch,
     })
     resumed = dvh._compute_nifti_based_dvh(*args, rotated_grid=grid)
     assert json.dumps(gen._encode_row(resumed)) == json.dumps(gen._encode_row(expected))
+
+
+@pytest.mark.parametrize("replace_on_read", [1, 2])
+def test_stage_binds_automatic_mask_metrics_to_source_bytes(tmp_path, monkeypatch, replace_on_read):
+    shape = (7, 22, 24)
+    course, ct, rd, dose = make_course(
+        tmp_path, shape, spacing=(1., 1., 2.), dose_shape=shape, dose_spacing=(1., 1., 2.),
+    )
+    path = course / "Segmentation_TotalSegmentator/automatic.nii.gz"
+    replacement_path = tmp_path / "replacement.nii.gz"
+    original = np.zeros(shape, dtype=bool)
+    original[2:4, 5:9, 6:10] = True
+    replacement = np.zeros(shape, dtype=bool)
+    replacement[2, 5, 6] = True
+    replacement[2:4, 5:9, 12:16] = True
+    write_mask(path, original, ct)
+    write_mask(replacement_path, replacement, ct)
+    expected_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    expected, = reference._compute_nifti_based_dvh_7b1f4c0(course, None, dose, rd, None, set())
+    assert expected["Volume (cm³)"] == pytest.approx(0.064)
+    assert expected["DmeanGy"] == pytest.approx(1.23315)
+
+    read_image = sitk.ReadImage
+    saved = tmp_path / "original.nii.gz"
+    reads = 0
+
+    def replace_during_read(filename, *args, **kwargs):
+        nonlocal reads
+        if isinstance(filename, str) and os.path.basename(filename) == path.name:
+            reads += 1
+            if reads == replace_on_read:
+                path.replace(saved)
+                replacement_path.replace(path)
+                try:
+                    return read_image(filename, *args, **kwargs)
+                finally:
+                    path.replace(replacement_path)
+                    saved.replace(path)
+        return read_image(filename, *args, **kwargs)
+
+    monkeypatch.setattr(sitk, "ReadImage", replace_during_read)
+    workbook = dvh.dvh_for_course(course, parallel_workers=1)
+    assert workbook is not None
+    gen.current(course)
+    assert reads >= 1
+    rows = pd.read_parquet(workbook.with_suffix(".parquet"))
+    automatic = rows[rows["Segmentation_Source"] == "NIfTI_Direct"]
+    if not automatic.empty:
+        row, = automatic.to_dict("records")
+        assert row["structure_provenance_sha256"] == expected_sha256
+        assert row["Volume (cm³)"] == expected["Volume (cm³)"]
+        assert row["DmeanGy"] == expected["DmeanGy"]
 
 
 def test_stage_outputs_and_cache_payloads_match_7b1f4c0(tmp_path, monkeypatch):

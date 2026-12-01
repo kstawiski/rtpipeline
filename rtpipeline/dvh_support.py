@@ -402,7 +402,8 @@ def weighted_plane_dvh(name, planes, dd, image, points):
     return result
 
 
-def publish_derived_mask(directory, name, mask, ct_image, component_paths, config_path, definitions, outcomes, ct_files):
+def publish_derived_mask(directory, name, mask, ct_image, component_paths, config_path, definitions,
+                         outcomes, ct_files, *, component_sha256=None):
     """Publish exact consumed mask plus a conservative complete dependency closure.
 
     All loaded component masks are bound, including inputs to nested derived
@@ -410,10 +411,16 @@ def publish_derived_mask(directory, name, mask, ct_image, component_paths, confi
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
+    components = []
+    for path in sorted(set(component_paths)):
+        identity = nifti_identity(path)
+        if component_sha256 is not None and identity['sha256'] != component_sha256[path]:
+            raise ValueError(f'Source mask changed after reading: {path}')
+        components.append(identity)
     closure = {'schema': 'dvh-derived-mask-v1', 'name': name,
                'ct_grid': grid_identity(ct_image),
                'ct_sources': [{'path': str(Path(p).resolve()), 'sha256': sha256_file(p)} for p in ct_files],
-               'components': [nifti_identity(p) for p in sorted(set(component_paths))],
+               'components': components,
                'configuration': {'path': str(Path(config_path).resolve()), 'sha256': sha256_file(config_path)},
                'definitions': definitions, 'outcomes': outcomes,
                'implementation_sha256': sha256_file(Path(__file__).with_name('custom_structures.py'))}

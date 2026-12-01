@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
 import numpy as np
@@ -3204,20 +3205,29 @@ def _create_custom_structures_rtstruct(
 
 
 def _read_nifti_mask(path, ct_image):
-    image = _resample_mask_to_ct_if_equivalent(sitk.ReadImage(str(path)), ct_image)
+    # SimpleITK opens a filename itself. Hash a private copy as it is written
+    # so a replacement at the source path cannot change the bytes it decodes.
+    digest = hashlib.sha256()
+    with TemporaryDirectory() as directory:
+        snapshot = Path(directory) / path.name
+        with path.open("rb") as source, snapshot.open("wb") as output:
+            while chunk := source.read(1024 * 1024):
+                output.write(chunk)
+                digest.update(chunk)
+        image = _resample_mask_to_ct_if_equivalent(sitk.ReadImage(str(snapshot)), ct_image)
     if image is None:
         logger.warning(
             "NIfTI DVH: rejected %s because its physical voxel grid does not match the planning CT",
             path,
         )
-    return image
+    return image, digest.hexdigest()
 
 
 def _inspect_nifti_mask(path, ct_image, pack, spool):
     from .dvh_nifti_masks import PackedMask, mask_box
 
     try:
-        image = _read_nifti_mask(path, ct_image)
+        image, digest = _read_nifti_mask(path, ct_image)
         if image is None:
             return None
         view = sitk.GetArrayViewFromImage(image)
@@ -3228,7 +3238,7 @@ def _inspect_nifti_mask(path, ct_image, pack, spool):
     if box is None:
         return None
     packed = PackedMask.write(box, view[box], spool) if pack else None
-    return path, box, packed
+    return path, digest, packed
 
 
 def _compute_nifti_based_dvh(
@@ -3323,8 +3333,10 @@ def _compute_nifti_based_dvh(
         # Inventory before resuming so the durable protocol sees exactly the
         # original keys, including later valid replacements for duplicate names.
         automatic_masks = {}
+        existing_lower = {n.lower().replace("__partial", "") for n in existing_roi_names}
         for name, path in candidates:
-            entry = _inspect_nifti_mask(path, ct_image, name in source_names, spool)
+            pack = name in source_names or name.lower() not in existing_lower
+            entry = _inspect_nifti_mask(path, ct_image, pack, spool)
             if entry is not None:
                 automatic_masks[name] = entry
         logger.info("NIfTI DVH: Loaded %d TotalSegmentator masks", len(automatic_masks))
@@ -3334,7 +3346,10 @@ def _compute_nifti_based_dvh(
         if processor is not None:
             try:
                 from dataclasses import asdict
-                available = {name: entry[2] for name, entry in automatic_masks.items()}
+                available = {
+                    name: packed if name in source_names else None
+                    for name, (_, _, packed) in automatic_masks.items()
+                }
                 custom_masks = processor.build_masks(available)
                 definitions = [asdict(cfg) for cfg in processor.custom_configs]
             except OSError:
@@ -3342,11 +3357,10 @@ def _compute_nifti_based_dvh(
             except Exception as exc:
                 logger.warning("NIfTI DVH: Failed to build custom composites: %s", exc)
 
-        component_paths = [path for path, _, _ in automatic_masks.values()]
+        component_sha256 = {path: digest for path, digest, _ in automatic_masks.values()}
         all_masks = automatic_masks | {
-            name: (None, packed.box, packed) for name, packed in custom_masks.items()
+            name: (None, None, packed) for name, packed in custom_masks.items()
         }
-        existing_lower = {n.lower().replace("__partial", "") for n in existing_roi_names}
         masks_to_compute = {n: m for n, m in all_masks.items() if n.lower() not in existing_lower}
         logger.info(
             "NIfTI DVH: Computing DVH for %d structures (skipping %d already in RTSTRUCT)",
@@ -3358,19 +3372,18 @@ def _compute_nifti_based_dvh(
         progress = roi_progress()
         cached_rows = roi_resume([(name, "NIFTI_Direct") for name in masks_to_compute], progress)
 
-        def measure(name, source_path, box, packed):
+        def measure(name, source_path, source_sha256, packed):
             task = (name, "NIFTI_Direct")
-            if roi_key(task) in cached_rows:
-                results.append(copy.deepcopy(cached_rows[roi_key(task)]))
+            cached = cached_rows.get(roi_key(task))
+            if cached is not None and (source_path is None or (
+                cached.get("structure_provenance_path") == str(source_path)
+                and cached.get("structure_provenance_sha256") == source_sha256
+            )):
+                results.append(copy.deepcopy(cached))
                 return
-            mask_zyx = packed.unpack() if packed is not None else None
+            mask_zyx = packed.unpack()
+            box = packed.box
             try:
-                if mask_zyx is None:
-                    image = _read_nifti_mask(source_path, ct_image)
-                    if image is None:
-                        return
-                    mask_zyx = sitk.GetArrayViewFromImage(image)[box].astype(bool)
-                    del image
                 roi_support = grid_support_ct[box]
                 roi_dose = dose_ct_arr[box]
                 coverage = mask_grid_coverage(mask_zyx, roi_support, ct_voxel_vol_cm3)
@@ -3419,8 +3432,9 @@ def _compute_nifti_based_dvh(
                     full_mask[box] = mask_zyx
                     source_path = publish_derived_mask(
                         derived_mask_output_dir or course_dir / "metadata" / "dvh_derived_masks",
-                        name, full_mask, ct_image, component_paths, custom_structures_config,
+                        name, full_mask, ct_image, component_sha256, custom_structures_config,
                         definitions, processor.structure_outcomes, dicom_files,
+                        component_sha256=component_sha256,
                     )
                     del full_mask
                     provenance_type = "DERIVED_NIFTI_MASK"
@@ -3456,6 +3470,11 @@ def _compute_nifti_based_dvh(
                         else None
                     ),
                 )
+
+                if (source_sha256 is not None
+                        and metrics.get("structure_provenance_sha256") != source_sha256):
+                    logger.warning("NIfTI DVH: Cannot bind measurements to source bytes for %s", source_path)
+                    return
 
                 cropped = any(s.start == 0 or s.stop == length
                               for s, length in zip(box, dose_ct_arr.shape))
@@ -3500,8 +3519,8 @@ def _compute_nifti_based_dvh(
             except Exception as exc:
                 logger.debug("NIfTI DVH: Failed for %s: %s", name, exc)
 
-        for name, (path, box, packed) in masks_to_compute.items():
-            measure(name, path, box, packed)
+        for name, (path, digest, packed) in masks_to_compute.items():
+            measure(name, path, digest, packed)
 
     logger.info("NIfTI DVH: Computed DVH for %d structures", len(results))
     return results
