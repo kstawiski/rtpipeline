@@ -1,6 +1,7 @@
 """Tests for rtpipeline.digest_cache."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -73,7 +74,7 @@ def _clean_cache_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyP
 
 @pytest.fixture(scope="module")
 def aged_workspace(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    """Create test files once and age them past the 3 s racy window using real wall clock."""
+    """Create dedicated files whose age is supplied by the test clock."""
     root = tmp_path_factory.mktemp("digest_cache_aged")
     files: dict[str, Path] = {}
 
@@ -116,18 +117,84 @@ def aged_workspace(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
         p.write_bytes(f"shard-payload-{i}-".encode("ascii") * 256)
         files[f"shard_{i}"] = p
 
-    # 2,000 files for the 8-process concurrency test
-    conc_dir = root / "concurrency_2000"
-    conc_dir.mkdir()
-    for i in range(2000):
-        (conc_dir / f"f_{i:04d}.bin").write_bytes(
-            f"file-{i:04d}:".encode("ascii") + bytes([i % 251]) * 1024
-        )
-    files["concurrency_dir"] = conc_dir
-
-    # Wait past the 3 s racy window (plus small margin for coarse kernel ticks)
-    time.sleep(3.2)
     return files
+
+
+@pytest.fixture(scope="module")
+def concurrency_workspace(tmp_path_factory: pytest.TempPathFactory) -> dict[Path, str]:
+    root = tmp_path_factory.mktemp("digest_cache_concurrent")
+    expected = {}
+    for i in range(2000):
+        path = root / f"f_{i:04d}.bin"
+        content = f"file-{i:04d}:".encode("ascii") + bytes([i % 251]) * 1024
+        path.write_bytes(content)
+        expected[path] = hashlib.sha256(content).hexdigest()
+    return expected
+
+
+def _model_trusted_mount(monkeypatch, root):
+    mountinfo = _make_mountinfo_for_device(root.stat().st_dev, "ext4")
+    monkeypatch.setattr(digest_cache, "_read_mountinfo", lambda: mountinfo)
+
+
+@pytest.fixture
+def trusted_mount(tmp_path, monkeypatch):
+    _model_trusted_mount(monkeypatch, tmp_path)
+
+
+def _model_cache_clock(monkeypatch, root, now_ns):
+    """Give this cache's shard creation and clock probes the same clock as its client."""
+    open_fd, close_fd, fstat = os.open, os.close, os.fstat
+    created_fds = set()
+
+    def open_with_clock(path, flags, *args, **kwargs):
+        fd = open_fd(path, flags, *args, **kwargs)
+        if flags & os.O_EXCL and isinstance(path, (str, os.PathLike)):
+            path = Path(path)
+            if path.is_relative_to(root) and (
+                path.suffix == ".dcache" or path.name.startswith(".clockprobe-")
+            ):
+                created_fds.add(fd)
+        return fd
+
+    def close_with_clock(fd):
+        created_fds.discard(fd)
+        return close_fd(fd)
+
+    def clocked_fstat(fd):
+        st = fstat(fd)
+        if fd in created_fds:
+            timestamp = now_ns()
+            return _clone_stat_result(st, st_mtime_ns=timestamp, st_ctime_ns=timestamp)
+        return st
+
+    monkeypatch.setattr(digest_cache, "_time_ns", now_ns)
+    monkeypatch.setattr(digest_cache, "_monotonic_ns", now_ns)
+    monkeypatch.setattr(os, "open", open_with_clock)
+    monkeypatch.setattr(os, "close", close_with_clock)
+    monkeypatch.setattr(os, "fstat", clocked_fstat)
+
+
+@pytest.fixture
+def aged_clock(tmp_path, monkeypatch):
+    # Anchor to this filesystem's timestamp. The larger offset also covers
+    # files created just before the first hash, including on coarse clocks.
+    now = tmp_path.stat().st_ctime_ns + 2 * digest_cache.RACY_WINDOW_NS
+    _model_cache_clock(monkeypatch, tmp_path, lambda: now)
+
+
+def _model_changed_ctime(monkeypatch, original_stat):
+    """Model a trusted filesystem advancing ctime even on a coarse real mount."""
+    fstat = os.fstat
+
+    def changed_fstat(fd):
+        st = fstat(fd)
+        if (st.st_dev, st.st_ino) == (original_stat.st_dev, original_stat.st_ino):
+            ctime = max(st.st_ctime_ns, original_stat.st_ctime_ns + 1)
+            return _clone_stat_result(st, st_ctime_ns=ctime)
+        return st
+
+    monkeypatch.setattr(os, "fstat", changed_fstat)
 
 
 # ---------------------------------------------------------------------------
@@ -135,6 +202,26 @@ def aged_workspace(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 # ---------------------------------------------------------------------------
 
 
+
+@pytest.mark.usefixtures("aged_clock")
+def test_real_temp_filesystem_follows_cache_policy(aged_workspace, tmp_path, monkeypatch):
+    st_dev = tmp_path.stat().st_dev
+    filesystem = digest_cache._detect_filesystem_type(tmp_path, st_dev)
+    trusted = filesystem in digest_cache.TRUSTED_CTIME_FILESYSTEMS
+    cache_dir = tmp_path / "real_cache"
+    monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cache_dir))
+
+    target = aged_workspace["big"]
+    expected = _direct_sha256(target)
+    counter = _ReadCounter(monkeypatch)
+    assert digest_cache.cache_enabled() is trusted
+    assert digest_cache.file_sha256(target) == expected
+    assert digest_cache.file_sha256(target) == expected
+    assert counter.calls == (1 if trusted else 2), filesystem
+    assert bool(list(cache_dir.glob("*.dcache"))) is trusted
+
+
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_hit_matches_bytes_and_reads_no_content(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -177,6 +264,7 @@ def test_hit_matches_bytes_and_reads_no_content(
     assert reload_rchar < (2 * 1024 * 1024) // 4
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_symlink_and_algorithm_key_isolation(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -221,12 +309,14 @@ def test_symlink_and_algorithm_key_isolation(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_change_same_size_is_miss(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     p = aged_workspace["mut_same_size"]
+    orig_st = p.stat()
     monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(tmp_path / "cache"))
     counter = _ReadCounter(monkeypatch)
 
@@ -241,12 +331,14 @@ def test_change_same_size_is_miss(
         handle.seek(0)
         handle.write(new_bytes)
 
+    _model_changed_ctime(monkeypatch, orig_st)
     new_digest = hashlib.sha256(new_bytes).hexdigest()
     assert new_digest != old_digest
     assert digest_cache.file_sha256(p) == new_digest
     assert counter.calls == 2
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_change_with_restored_mtime_is_miss(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -269,17 +361,20 @@ def test_change_with_restored_mtime_is_miss(
         handle.write(new_bytes)
     os.utime(p, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
 
-    mod_st = p.stat()
+    _model_changed_ctime(monkeypatch, orig_st)
+    with p.open("rb") as handle:
+        mod_st = os.fstat(handle.fileno())
     assert mod_st.st_ino == orig_st.st_ino
     assert mod_st.st_size == orig_st.st_size
     assert mod_st.st_mtime_ns == orig_st.st_mtime_ns
-    assert mod_st.st_ctime_ns != orig_st.st_ctime_ns
+    assert mod_st.st_ctime_ns > orig_st.st_ctime_ns
 
     new_digest = hashlib.sha256(new_bytes).hexdigest()
     assert digest_cache.file_sha256(p) == new_digest
     assert counter.calls == 2
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_replace_by_rename_new_inode_is_miss(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -310,12 +405,14 @@ def test_replace_by_rename_new_inode_is_miss(
     assert counter.calls == 2
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_truncate_and_rewrite_is_miss(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     p = aged_workspace["mut_truncate"]
+    orig_st = p.stat()
     monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(tmp_path / "cache"))
     counter = _ReadCounter(monkeypatch)
 
@@ -326,11 +423,13 @@ def test_truncate_and_rewrite_is_miss(
 
     new_bytes = b"WWWW" * 1024
     p.write_bytes(new_bytes)  # O_TRUNC + write same size
+    _model_changed_ctime(monkeypatch, orig_st)
     new_digest = hashlib.sha256(new_bytes).hexdigest()
     assert digest_cache.file_sha256(p) == new_digest
     assert counter.calls == 2
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_change_through_second_hard_link_is_miss(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -338,8 +437,14 @@ def test_change_through_second_hard_link_is_miss(
 ) -> None:
     p1 = aged_workspace["mut_hardlink"]
     p2 = aged_workspace["mut_hardlink_link2"]
-    assert p1.stat().st_ino == p2.stat().st_ino
+    orig_st = p2.stat()
 
+    def open_hardlink(path, *args, **kwargs):
+        # Model a single client inode for the two names. FUSE can expose
+        # separate client inodes and page caches even for real hard links.
+        return open(p2 if path == p1 else path, *args, **kwargs)
+
+    monkeypatch.setattr(digest_cache, "open", open_hardlink, raising=False)
     monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(tmp_path / "cache"))
     counter = _ReadCounter(monkeypatch)
 
@@ -351,12 +456,12 @@ def test_change_through_second_hard_link_is_miss(
     assert counter.calls == 1
 
     # Mutate through the second hard link (same size, even restoring mtime)
-    orig_st = p1.stat()
     new_bytes = b"VVVV" * 1024
     with open(p2, "r+b") as handle:
         handle.seek(0)
         handle.write(new_bytes)
     os.utime(p2, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    _model_changed_ctime(monkeypatch, orig_st)
 
     new_digest = hashlib.sha256(new_bytes).hexdigest()
     assert digest_cache.file_sha256(p1) == new_digest
@@ -368,6 +473,7 @@ def test_change_through_second_hard_link_is_miss(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("trusted_mount")
 def test_racy_rule_wall_clock(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -379,6 +485,9 @@ def test_racy_rule_wall_clock(
     fresh = tmp_path / "fresh.bin"
     fresh.write_bytes(b"fresh-content" * 100)
     expected = _direct_sha256(fresh)
+    st = fresh.stat()
+    now = max(st.st_mtime_ns, st.st_ctime_ns)
+    _model_cache_clock(monkeypatch, tmp_path, lambda: now)
 
     # Within the 3 s racy window: returns right digest, must NOT store
     assert digest_cache.file_sha256(fresh) == expected
@@ -386,8 +495,8 @@ def test_racy_rule_wall_clock(
     assert digest_cache.file_sha256(fresh) == expected
     assert counter.calls == 2  # still a miss because previous call did not store
 
-    # Wait past the 3 s window: now it stores and subsequent call hits
-    time.sleep(3.2)
+    # Advance past the racy window: now it stores and the subsequent call hits.
+    now += digest_cache.RACY_WINDOW_NS + 1
     assert digest_cache.file_sha256(fresh) == expected
     assert counter.calls == 3
     assert digest_cache.file_sha256(fresh) == expected
@@ -454,6 +563,7 @@ def test_off_by_default_creates_no_cache_and_matches_direct_hash(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_forced_off_reads_every_file(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -484,6 +594,7 @@ def test_forced_off_reads_every_file(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_torn_tail_ignored_and_preceding_records_still_hit(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -533,6 +644,7 @@ def test_torn_tail_ignored_and_preceding_records_still_hit(
         assert counter.calls == 1
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_damaged_record_in_middle_makes_entire_shard_unused(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -579,6 +691,7 @@ def test_damaged_record_in_middle_makes_entire_shard_unused(
         assert counter.calls == len(targets), f"failed to discard shard for {label}"
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_damaged_shard_does_not_poison_healthy_sibling_shard(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -607,43 +720,53 @@ def test_damaged_shard_does_not_poison_healthy_sibling_shard(
 
 
 _SUBPROCESS_HASH_SCRIPT = """
-import json, sys
+import json
+import sys
+from pathlib import Path
+from pytest import MonkeyPatch
 from rtpipeline import digest_cache
-paths = json.loads(sys.stdin.read())
-out = [[p, digest_cache.file_sha256(p)] for p in paths]
-sys.stdout.write(json.dumps(out))
+from test_digest_cache import _model_cache_clock, _model_trusted_mount
+
+root, now, paths = json.load(sys.stdin)
+with MonkeyPatch.context() as patch:
+    _model_trusted_mount(patch, Path(root))
+    _model_cache_clock(patch, Path(root), lambda: now)
+    json.dump([[p, digest_cache.file_sha256(p)] for p in paths], sys.stdout)
 """
 
 
-def _spawn_hash_worker(cache_dir: Path, paths: list[str]) -> subprocess.Popen[str]:
+def _hash_in_subprocess(
+    cache_dir: Path, paths: list[str], now: int, *, timeout: int = 30,
+) -> list[list[str]]:
     env = os.environ.copy()
     env[digest_cache.CACHE_DIR_ENV] = str(cache_dir)
     env.pop(digest_cache.CACHE_MODE_ENV, None)
-    repo_root = str(Path(digest_cache.__file__).resolve().parent.parent)
-    existing_pp = env.get("PYTHONPATH", "")
-    if repo_root not in existing_pp.split(os.pathsep):
-        env["PYTHONPATH"] = os.pathsep.join([repo_root, existing_pp]) if existing_pp else repo_root
-    return subprocess.Popen(
+    tests_dir = Path(__file__).resolve().parent
+    pythonpaths = [str(tests_dir), str(tests_dir.parent)]
+    if env.get("PYTHONPATH"):
+        pythonpaths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(pythonpaths)
+    result = subprocess.run(
         [sys.executable, "-c", _SUBPROCESS_HASH_SCRIPT],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        input=json.dumps((str(cache_dir.parent), now, paths)),
+        capture_output=True,
         text=True,
         env=env,
+        timeout=timeout,
     )
+    assert result.returncode == 0, f"worker failed: {result.stderr}"
+    return json.loads(result.stdout)
 
 
+@pytest.mark.usefixtures("trusted_mount")
 def test_concurrency_8_processes_2000_overlapping_files(
-    aged_workspace: dict[str, Path],
+    concurrency_workspace: dict[Path, str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    conc_dir = aged_workspace["concurrency_dir"]
-    all_files = sorted(conc_dir.glob("f_*.bin"))
+    all_files = sorted(concurrency_workspace)
     assert len(all_files) == 2000
-
-    # Ground truth computed directly
-    expected = {str(p): _direct_sha256(p) for p in all_files}
+    expected = {str(path): digest for path, digest in concurrency_workspace.items()}
 
     cache_dir = tmp_path / "concurrent_cache"
     # 8 overlapping subsets covering all 2,000 files (each worker hashes 750 files,
@@ -654,12 +777,15 @@ def test_concurrency_8_processes_2000_overlapping_files(
         start = (w * 250) % 2000
         subsets.append([str(all_files[(start + offset) % 2000]) for offset in range(750)])
 
-    procs = [_spawn_hash_worker(cache_dir, subset) for subset in subsets]
-    results: list[list[list[str]]] = []
-    for proc, subset in zip(procs, subsets):
-        stdout, stderr = proc.communicate(input=json.dumps(subset), timeout=60)
-        assert proc.returncode == 0, f"worker failed: {stderr}"
-        results.append(json.loads(stdout))
+    now = tmp_path.stat().st_ctime_ns + 2 * digest_cache.RACY_WINDOW_NS
+    _model_cache_clock(monkeypatch, tmp_path, lambda: now)
+    # The same 6,000 requests also exercise the modeled cache on slow mounts.
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        workers = [
+            pool.submit(_hash_in_subprocess, cache_dir, subset, now, timeout=900)
+            for subset in subsets
+        ]
+        results = [worker.result() for worker in workers]
 
     seen: set[str] = set()
     for worker_result in results:
@@ -675,12 +801,14 @@ def test_concurrency_8_processes_2000_overlapping_files(
     # Verify every shard parses cleanly with zero damage and all 2,000 files hit from a fresh process
     digest_cache.reset_process_cache()
     monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cache_dir))
+    counter = _ReadCounter(monkeypatch)
     io_before = _read_proc_self_io()
     for p in all_files:
         assert digest_cache.file_sha256(p) == expected[str(p)]
     io_after = _read_proc_self_io()
     # 2,000 files x ~1 KiB = ~2 MiB raw content, plus shard index ~260 KiB.
     # All 2,000 files hit in memory after loading shards once (< 1 MiB total read).
+    assert counter.calls == 0
     assert (io_after["rchar"] - io_before["rchar"]) < 1024 * 1024
 
 
@@ -690,6 +818,7 @@ def test_concurrency_8_processes_2000_overlapping_files(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("trusted_mount")
 def test_failed_fstat_and_failed_read_never_cache_or_mask_errors(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -722,6 +851,7 @@ def test_failed_fstat_and_failed_read_never_cache_or_mask_errors(
     assert not list(cache_dir.glob("*.dcache"))
 
 
+@pytest.mark.usefixtures("trusted_mount")
 def test_unwritable_cache_dir_falls_back_gracefully(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -736,6 +866,7 @@ def test_unwritable_cache_dir_falls_back_gracefully(
     assert digest_cache.file_sha256(p) == _direct_sha256(p)
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_reader_picks_up_other_process_append_on_miss(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -752,10 +883,7 @@ def test_reader_picks_up_other_process_append_on_miss(
     assert digest_cache.file_sha256(p0) == exp0
 
     # Separate process B hashes p1 and writes to its own shard
-    proc = _spawn_hash_worker(cache_dir, [str(p1)])
-    stdout, stderr = proc.communicate(input=json.dumps([str(p1)]), timeout=30)
-    assert proc.returncode == 0, f"worker failed: {stderr}"
-    assert json.loads(stdout) == [[str(p1), exp1]]
+    assert _hash_in_subprocess(cache_dir, [str(p1)], digest_cache._time_ns()) == [[str(p1), exp1]]
 
     # Now Process A looks up p1: misses in-memory index, refreshes shards, hits B's record!
     counter = _ReadCounter(monkeypatch)
@@ -763,6 +891,7 @@ def test_reader_picks_up_other_process_append_on_miss(
     assert counter.calls == 0
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_file_mutated_during_read_is_not_stored(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -782,6 +911,7 @@ def test_file_mutated_during_read_is_not_stored(
             writer.seek(0)
             writer.write(b"9999" * 1024)
         os.utime(target, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        _model_changed_ctime(monkeypatch, orig_st)
         return res
 
     monkeypatch.setattr(digest_cache, "_hash_stream", mutating_hash_stream)
@@ -796,6 +926,7 @@ def test_file_mutated_during_read_is_not_stored(
     assert counter.calls == 1
 
 
+@pytest.mark.usefixtures("trusted_mount")
 def test_conflicting_shards_refuse_cache_hit(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -818,6 +949,7 @@ def test_conflicting_shards_refuse_cache_hit(
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork unavailable")
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_fork_opens_distinct_writer_shard(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -852,6 +984,7 @@ def test_fork_opens_distinct_writer_shard(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_all_connected_release_helpers_use_digest_cache_and_preserve_contracts(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -1023,6 +1156,7 @@ def _make_mountinfo_for_device(st_dev: int, fs_type: str, mount_point: str = "/"
 @pytest.mark.parametrize("mode", ["off", "miss", "hit"])
 @pytest.mark.parametrize("chunk", [-1, 0])
 @pytest.mark.parametrize("algorithm", ["sha256", "md5"])
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_nonpositive_chunk_hashes_whole_file(tmp_path, monkeypatch, algorithm, chunk, mode):
     from rtpipeline import utils
 
@@ -1034,21 +1168,6 @@ def test_nonpositive_chunk_hashes_whole_file(tmp_path, monkeypatch, algorithm, c
     counter = _ReadCounter(monkeypatch)
 
     if mode != "off":
-        st = target.stat()
-        dev = st.st_dev
-        # Age the target without changing the actual clock or the shard timestamps.
-        aged_ns = min(st.st_mtime_ns, st.st_ctime_ns) - 4_000_000_000
-        real_fstat = os.fstat
-
-        def aged_fstat(fd):
-            current = real_fstat(fd)
-            if (current.st_dev, current.st_ino) == (dev, st.st_ino):
-                return _clone_stat_result(current, st_mtime_ns=aged_ns, st_ctime_ns=aged_ns)
-            return current
-
-        monkeypatch.setattr(os, "fstat", aged_fstat)
-        monkeypatch.setattr(digest_cache, "_read_mountinfo",
-                            lambda: _make_mountinfo_for_device(dev, "ext4"))
         monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(tmp_path / "cache"))
     if mode == "hit":
         assert helper(target) == expected
@@ -1061,6 +1180,7 @@ def test_nonpositive_chunk_hashes_whole_file(tmp_path, monkeypatch, algorithm, c
         assert counter.calls == reads_before + 1
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_other_device_file_never_stored_and_always_hashed(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -1120,6 +1240,7 @@ def test_other_device_file_never_stored_and_always_hashed(
     assert counter.calls == 5  # other-device file hashed from bytes every time
 
 
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_st_dev_in_cache_key_prevents_cross_device_collision(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
@@ -1292,6 +1413,7 @@ def test_mtime_restored_same_size_rewrite_on_simulated_sshfs_never_cached(
     assert not cache_dir.exists() or not list(cache_dir.glob("*.dcache"))
 
 
+@pytest.mark.usefixtures("trusted_mount")
 def test_clock_offset_calibration_end_to_end(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1333,6 +1455,7 @@ def test_clock_offset_calibration_end_to_end(
         return st
 
     monkeypatch.setattr(digest_cache, "_time_ns", lambda: client_now[0])
+    monkeypatch.setattr(digest_cache, "_monotonic_ns", lambda: client_now[0])
     monkeypatch.setattr(os, "open", tracking_open)
     monkeypatch.setattr(os, "close", tracking_close)
     monkeypatch.setattr(os, "fstat", skewed_fstat)
@@ -1372,6 +1495,7 @@ def test_clock_offset_calibration_end_to_end(
     assert counter.calls == 7
 
 
+@pytest.mark.usefixtures("trusted_mount")
 def test_clock_offset_remeasured_every_60s_when_storing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1543,6 +1667,7 @@ def test_wall_clock_step_never_caches_same_tick_rewrite(tmp_path, monkeypatch, p
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork unavailable")
+@pytest.mark.usefixtures("trusted_mount", "aged_clock")
 def test_fork_while_thread_holds_store_lock_hashes_within_10s(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
