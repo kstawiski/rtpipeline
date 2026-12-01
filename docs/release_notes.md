@@ -51,7 +51,7 @@ workflow recomputes their outputs after an upgrade.
 
 ## 3.0.7 — 2026-11-24
 
-Cite this release by version and by the DOI archived for the `v3.0.7` tag (see
+Release 3.0.7 was not published separately; its changes are part of 3.0.10 (see
 [citing](citing.md)). This release corrects the Vx volumes that 3.0.5 and 3.0.6
 report when a dose sample lies within floating-point rounding of a threshold. After
 upgrade, the workflow recomputes the DVH outputs, because the code that produces
