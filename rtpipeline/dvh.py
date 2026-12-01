@@ -60,6 +60,7 @@ DVH_MEASUREMENT_CODE_SOURCES = (
     "custom_structures.py",
     "custom_structures_rtstruct.py",
     "dvh.py",
+    "dvh_nifti_masks.py",
     "dvh_support.py",
     "dvh_rotation.py",
     "planning_dose_selection.py",
@@ -3199,6 +3200,34 @@ def _create_custom_structures_rtstruct(
     return create(course_dir, config_path, rs_manual, rs_auto)
 
 
+def _read_nifti_mask(path, ct_image):
+    image = _resample_mask_to_ct_if_equivalent(sitk.ReadImage(str(path)), ct_image)
+    if image is None:
+        logger.warning(
+            "NIfTI DVH: rejected %s because its physical voxel grid does not match the planning CT",
+            path,
+        )
+    return image
+
+
+def _inspect_nifti_mask(path, ct_image, pack, spool):
+    from .dvh_nifti_masks import PackedMask, mask_box
+
+    try:
+        image = _read_nifti_mask(path, ct_image)
+        if image is None:
+            return None
+        view = sitk.GetArrayViewFromImage(image)
+        box = mask_box(view)
+    except Exception as exc:
+        logger.debug("NIfTI DVH: Failed to load %s: %s", path, exc)
+        return None
+    if box is None:
+        return None
+    packed = PackedMask.write(box, view[box], spool) if pack else None
+    return path, box, packed
+
+
 def _compute_nifti_based_dvh(
     course_dir: Path,
     custom_structures_config: Optional[Union[str, Path]],
@@ -3272,201 +3301,204 @@ def _compute_nifti_based_dvh(
     max_dose_gy = float(np.max(dose_ct_arr)) if dose_ct_arr.size > 0 else 0.0
     ct_voxel_vol_cm3 = (ct_spacing[0] * ct_spacing[1] * ct_spacing[2]) / 1000.0
 
-    # --- Load TotalSegmentator NIfTI masks (resampled to CT) ---
-    # Masks stored as (z, y, x) — SimpleITK native order
-    ts_masks_zyx: Dict[str, np.ndarray] = {}
-    ts_mask_paths: Dict[str, Path] = {}
-    for ts_name, nii_file in _iter_totalseg_masks(seg_root):
-        try:
-            img = sitk.ReadImage(str(nii_file))
-            img = _resample_mask_to_ct_if_equivalent(img, ct_image)
-            if img is None:
-                logger.warning(
-                    "NIfTI DVH: rejected %s because its physical voxel grid does not "
-                    "match the planning CT",
-                    nii_file,
-                )
-                continue
-            arr = sitk.GetArrayFromImage(img).astype(bool)
-            if np.any(arr):
-                ts_masks_zyx[ts_name] = arr
-                ts_mask_paths[ts_name] = nii_file
-        except Exception as exc:
-            logger.debug("NIfTI DVH: Failed to load %s: %s", ts_name, exc)
+    from .dvh_nifti_masks import NiftiCustomStructureProcessor, SPOOL_LIMIT_BYTES
+    from tempfile import SpooledTemporaryFile
 
-    logger.info("NIfTI DVH: Loaded %d TotalSegmentator masks", len(ts_masks_zyx))
+    with SpooledTemporaryFile(max_size=SPOOL_LIMIT_BYTES) as spool:
+        processor = None
+        candidates = list(_iter_totalseg_masks(seg_root))
+        source_names = set()
+        if custom_structures_config:
+            try:
+                processor = NiftiCustomStructureProcessor(ct_spacing, dose_ct_arr.shape, spool)
+                processor.load_config(custom_structures_config)
+                source_names = processor.source_candidates(name for name, _ in candidates)
+            except Exception as exc:
+                logger.warning("NIfTI DVH: Failed to build custom composites: %s", exc)
+                processor = None
 
-    # --- Build custom composite structures ---
-    custom_masks_zyx: Dict[str, np.ndarray] = {}
-    if custom_structures_config:
-        try:
-            from .custom_structures import CustomStructureProcessor
-            processor = CustomStructureProcessor(spacing=ct_spacing)
-            processor.load_config(custom_structures_config)
+        # Inventory before resuming so the durable protocol sees exactly the
+        # original keys, including later valid replacements for duplicate names.
+        automatic_masks = {}
+        for name, path in candidates:
+            entry = _inspect_nifti_mask(path, ct_image, name in source_names, spool)
+            if entry is not None:
+                automatic_masks[name] = entry
+        logger.info("NIfTI DVH: Loaded %d TotalSegmentator masks", len(automatic_masks))
 
-            # CustomStructureProcessor expects (Y, X, Z) masks (rt-utils convention)
-            masks_yxz = {name: np.moveaxis(m, 0, -1) for name, m in ts_masks_zyx.items()}
-            custom_yxz = processor.process_all_custom_structures(masks_yxz)
-
-            # Convert back to (Z, Y, X) for dose array indexing
-            for name, mask in custom_yxz.items():
-                arr = np.moveaxis(mask.astype(bool), -1, 0)
-                if np.any(arr):
-                    custom_masks_zyx[name] = arr
-        except Exception as exc:
-            logger.warning("NIfTI DVH: Failed to build custom composites: %s", exc)
-
-    # --- Merge all masks, skip already-computed structures ---
-    all_masks = {}
-    all_masks.update(ts_masks_zyx)
-    all_masks.update(custom_masks_zyx)
-
-    existing_lower = {n.lower().replace("__partial", "") for n in existing_roi_names}
-    masks_to_compute = {n: m for n, m in all_masks.items() if n.lower() not in existing_lower}
-
-    logger.info(
-        "NIfTI DVH: Computing DVH for %d structures (skipping %d already in RTSTRUCT)",
-        len(masks_to_compute), len(all_masks) - len(masks_to_compute),
-    )
-
-    # --- Compute DVH for each mask ---
-    from .dvh_generation import roi_progress, roi_key, roi_resume, commit_roi
-    from .durable_progress import DurableProgressError
-    progress = roi_progress()
-    cached_rows = roi_resume([(name, "NIFTI_Direct") for name in masks_to_compute], progress)
-    for name, mask_zyx in masks_to_compute.items():
-        task = (name, "NIFTI_Direct")
-        if roi_key(task) in cached_rows:
-            results.append(copy.deepcopy(cached_rows[roi_key(task)]))
-            continue
-        try:
-            coverage = mask_grid_coverage(mask_zyx, grid_support_ct, ct_voxel_vol_cm3)
-            if composite_grid is not None:
-                coverage["method"] = "composite_all_source_grid_support"
-            dose_values = dose_ct_arr[mask_zyx]
-            if dose_values.size == 0:
-                continue
-
-            metrics = _compute_metrics_from_arrays(
-                dose_values, ct_voxel_vol_cm3, max_dose_gy, rx_est,
-            )
-            if metrics is None:
-                continue
-            if rotated_grid is not None:
-                from .dvh_rotation import add_brachy_metrics_from_values
-                metrics = add_brachy_metrics_from_values(
-                    dose_values, ct_voxel_vol_cm3, max_dose_gy, metrics)
-
-            target_like = _is_target_structure(name)
-            zero_qc = _near_zero_dose_geometry_qc(
-                metrics,
-                target_like=target_like,
-                rtstruct_ds=None,
-                roi_number=None,
-                dose_ds=None,
-            )
-            covered_values = dose_ct_arr[mask_zyx & grid_support_ct]
-            covered = (_compute_metrics_from_arrays(covered_values, ct_voxel_vol_cm3, max_dose_gy, rx_est)
-                       if coverage["status"] == "partial_grid" else None)
-            if rotated_grid is not None and covered is not None:
-                covered = add_brachy_metrics_from_values(
-                    covered_values, ct_voxel_vol_cm3, max_dose_gy, covered)
-            if zero_qc["trigger_metric"] is not None:
-                zero_qc["status"] = {"fully_covered": "zero_dose_in_grid",
-                                     "partial_grid": "zero_dose_partly_inside_dose_grid",
-                                     "outside_grid": "zero_dose_outside_dose_grid"}.get(coverage["status"], "zero_dose_geometry_unresolved")
-                zero_qc["reason"] = "Independent resampled RTDOSE support was measured for the ROI."
-            source_path = ts_mask_paths.get(name)
-            provenance_type = "NIFTI_MASK"
-            if name in custom_masks_zyx:
+        custom_masks = {}
+        definitions = []
+        if processor is not None:
+            try:
                 from dataclasses import asdict
-                source_path = publish_derived_mask(
-                    derived_mask_output_dir or course_dir / "metadata" / "dvh_derived_masks",
-                    name, mask_zyx, ct_image, list(ts_mask_paths.values()), custom_structures_config,
-                    [asdict(cfg) for cfg in processor.custom_configs], processor.structure_outcomes,
-                    dicom_files,
+                available = {name: entry[2] for name, entry in automatic_masks.items()}
+                custom_masks = processor.build_masks(available)
+                definitions = [asdict(cfg) for cfg in processor.custom_configs]
+            except OSError:
+                raise
+            except Exception as exc:
+                logger.warning("NIfTI DVH: Failed to build custom composites: %s", exc)
+
+        component_paths = [path for path, _, _ in automatic_masks.values()]
+        all_masks = automatic_masks | {
+            name: (None, packed.box, packed) for name, packed in custom_masks.items()
+        }
+        existing_lower = {n.lower().replace("__partial", "") for n in existing_roi_names}
+        masks_to_compute = {n: m for n, m in all_masks.items() if n.lower() not in existing_lower}
+        logger.info(
+            "NIfTI DVH: Computing DVH for %d structures (skipping %d already in RTSTRUCT)",
+            len(masks_to_compute), len(all_masks) - len(masks_to_compute),
+        )
+
+        from .dvh_generation import roi_progress, roi_key, roi_resume, commit_roi
+        from .durable_progress import DurableProgressError
+        progress = roi_progress()
+        cached_rows = roi_resume([(name, "NIFTI_Direct") for name in masks_to_compute], progress)
+
+        def measure(name, source_path, box, packed):
+            task = (name, "NIFTI_Direct")
+            if roi_key(task) in cached_rows:
+                results.append(copy.deepcopy(cached_rows[roi_key(task)]))
+                return
+            mask_zyx = packed.unpack() if packed is not None else None
+            try:
+                if mask_zyx is None:
+                    image = _read_nifti_mask(source_path, ct_image)
+                    if image is None:
+                        return
+                    mask_zyx = sitk.GetArrayViewFromImage(image)[box].astype(bool)
+                    del image
+                roi_support = grid_support_ct[box]
+                roi_dose = dose_ct_arr[box]
+                coverage = mask_grid_coverage(mask_zyx, roi_support, ct_voxel_vol_cm3)
+                if composite_grid is not None:
+                    coverage["method"] = "composite_all_source_grid_support"
+                dose_values = roi_dose[mask_zyx]
+                if dose_values.size == 0:
+                    return
+
+                metrics = _compute_metrics_from_arrays(
+                    dose_values, ct_voxel_vol_cm3, max_dose_gy, rx_est,
                 )
-                provenance_type = "DERIVED_NIFTI_MASK"
-            metrics = annotate_dvh_metrics(
-                metrics,
-                technique=technique,
-                structure_name=name,
-                target_like=target_like,
-                prescription_resolved=prescription_resolved,
-                dose_response_eligible=dose_response_eligible,
-                dose_response_ineligibility_reason=dose_response_ineligibility_reason,
-                quarantine_near_zero=bool(
-                    target_like
-                    and zero_qc.get("trigger_value_gy") is not None
-                    and float(zero_qc["trigger_value_gy"]) <= 0.1
-                ),
-                rtstruct_sop_instance_uid=None,
-                rtstruct_path=None,
-                structure_provenance_type=provenance_type,
-                grid_coverage=coverage,
-                covered_metrics=covered,
-                structure_provenance_path=source_path,
-                zero_dose_status=str(zero_qc["status"]),
-                zero_dose_reason=str(zero_qc["reason"]),
-                zero_dose_trigger_metric=(
-                    str(zero_qc["trigger_metric"])
-                    if zero_qc["trigger_metric"] is not None
-                    else None
-                ),
-                zero_dose_trigger_value_gy=(
-                    float(zero_qc["trigger_value_gy"])
-                    if zero_qc["trigger_value_gy"] is not None
-                    else None
-                ),
-            )
+                if metrics is None:
+                    return
+                if rotated_grid is not None:
+                    from .dvh_rotation import add_brachy_metrics_from_values
+                    metrics = add_brachy_metrics_from_values(
+                        dose_values, ct_voxel_vol_cm3, max_dose_gy, metrics)
 
-            # Check if mask is cropped at image boundary
-            cropped = False
-            try:
-                mask_yxz = np.moveaxis(mask_zyx, 0, -1)
-                cropped = mask_is_cropped(mask_yxz)
-            except Exception:
-                pass
+                target_like = _is_target_structure(name)
+                zero_qc = _near_zero_dose_geometry_qc(
+                    metrics,
+                    target_like=target_like,
+                    rtstruct_ds=None,
+                    roi_number=None,
+                    dose_ds=None,
+                )
+                covered = None
+                if coverage["status"] == "partial_grid":
+                    covered_values = roi_dose[mask_zyx & roi_support]
+                    covered = _compute_metrics_from_arrays(
+                        covered_values, ct_voxel_vol_cm3, max_dose_gy, rx_est,
+                    )
+                    if rotated_grid is not None and covered is not None:
+                        covered = add_brachy_metrics_from_values(
+                            covered_values, ct_voxel_vol_cm3, max_dose_gy, covered)
+                    del covered_values
+                if zero_qc["trigger_metric"] is not None:
+                    zero_qc["status"] = {"fully_covered": "zero_dose_in_grid",
+                                         "partial_grid": "zero_dose_partly_inside_dose_grid",
+                                         "outside_grid": "zero_dose_outside_dose_grid"}.get(coverage["status"], "zero_dose_geometry_unresolved")
+                    zero_qc["reason"] = "Independent resampled RTDOSE support was measured for the ROI."
+                provenance_type = "NIFTI_MASK"
+                if name in custom_masks:
+                    full_mask = np.zeros(dose_ct_arr.shape, dtype=bool)
+                    full_mask[box] = mask_zyx
+                    source_path = publish_derived_mask(
+                        derived_mask_output_dir or course_dir / "metadata" / "dvh_derived_masks",
+                        name, full_mask, ct_image, component_paths, custom_structures_config,
+                        definitions, processor.structure_outcomes, dicom_files,
+                    )
+                    del full_mask
+                    provenance_type = "DERIVED_NIFTI_MASK"
+                metrics = annotate_dvh_metrics(
+                    metrics,
+                    technique=technique,
+                    structure_name=name,
+                    target_like=target_like,
+                    prescription_resolved=prescription_resolved,
+                    dose_response_eligible=dose_response_eligible,
+                    dose_response_ineligibility_reason=dose_response_ineligibility_reason,
+                    quarantine_near_zero=bool(
+                        target_like
+                        and zero_qc.get("trigger_value_gy") is not None
+                        and float(zero_qc["trigger_value_gy"]) <= 0.1
+                    ),
+                    rtstruct_sop_instance_uid=None,
+                    rtstruct_path=None,
+                    structure_provenance_type=provenance_type,
+                    grid_coverage=coverage,
+                    covered_metrics=covered,
+                    structure_provenance_path=source_path,
+                    zero_dose_status=str(zero_qc["status"]),
+                    zero_dose_reason=str(zero_qc["reason"]),
+                    zero_dose_trigger_metric=(
+                        str(zero_qc["trigger_metric"])
+                        if zero_qc["trigger_metric"] is not None
+                        else None
+                    ),
+                    zero_dose_trigger_value_gy=(
+                        float(zero_qc["trigger_value_gy"])
+                        if zero_qc["trigger_value_gy"] is not None
+                        else None
+                    ),
+                )
 
-            display_name = name
-            if cropped and not display_name.endswith("__partial"):
-                display_name = f"{display_name}__partial"
+                cropped = any(s.start == 0 or s.stop == length
+                              for s, length in zip(box, dose_ct_arr.shape))
 
-            # Build curve data for JSON export
-            curve_points: list = []
-            try:
-                bin_width = 0.01
-                n_bins = max(int(np.ceil(max_dose_gy / bin_width)) + 1, 2)
-                bin_edges = np.linspace(0, n_bins * bin_width, n_bins + 1)
-                hist, _ = np.histogram(dose_values, bins=bin_edges)
-                cum_counts = np.cumsum(hist[::-1])[::-1]
-                if cum_counts[0] > 0 and coverage["status"] == "fully_covered":
-                    vol_pct = cum_counts.astype(float) / cum_counts[0] * 100.0
-                    centers = (bin_edges[:-1] + bin_edges[1:]) / 2.0
-                    for d, v in zip(centers, vol_pct):
-                        curve_points.append({"x": float(d), "y": float(v)})
-            except Exception:
-                pass
+                display_name = name
+                if cropped and not display_name.endswith("__partial"):
+                    display_name = f"{display_name}__partial"
 
-            metrics.update({
-                "ROI_Number": -1,
-                "ROI_Name": display_name,
-                "ROI_OriginalName": name,
-                "Segmentation_Source": "NIfTI_Direct",
-                "structure_cropped": cropped,
-                "_curve_data": curve_points,
-            })
-            commit_roi(task, metrics, progress)
-            results.append(metrics)
-            logger.debug(
-                "NIfTI DVH: %s -> Dmean=%s Gy, Vol=%.1f cm³",
-                name, metrics["DmeanGy"], metrics["Volume (cm³)"],
-            )
+                # Build curve data for JSON export
+                curve_points: list = []
+                try:
+                    bin_width = 0.01
+                    n_bins = max(int(np.ceil(max_dose_gy / bin_width)) + 1, 2)
+                    bin_edges = np.linspace(0, n_bins * bin_width, n_bins + 1)
+                    hist, _ = np.histogram(dose_values, bins=bin_edges)
+                    cum_counts = np.cumsum(hist[::-1])[::-1]
+                    if cum_counts[0] > 0 and coverage["status"] == "fully_covered":
+                        vol_pct = cum_counts.astype(float) / cum_counts[0] * 100.0
+                        centers = (bin_edges[:-1] + bin_edges[1:]) / 2.0
+                        for d, v in zip(centers, vol_pct):
+                            curve_points.append({"x": float(d), "y": float(v)})
+                except Exception:
+                    pass
 
-        except DurableProgressError:
-            raise
-        except Exception as exc:
-            logger.debug("NIfTI DVH: Failed for %s: %s", name, exc)
+                metrics.update({
+                    "ROI_Number": -1,
+                    "ROI_Name": display_name,
+                    "ROI_OriginalName": name,
+                    "Segmentation_Source": "NIfTI_Direct",
+                    "structure_cropped": cropped,
+                    "_curve_data": curve_points,
+                })
+                commit_roi(task, metrics, progress)
+                results.append(metrics)
+                logger.debug(
+                    "NIfTI DVH: %s -> Dmean=%s Gy, Vol=%.1f cm³",
+                    name, metrics["DmeanGy"], metrics["Volume (cm³)"],
+                )
+
+            except DurableProgressError:
+                raise
+            except Exception as exc:
+                logger.debug("NIfTI DVH: Failed for %s: %s", name, exc)
+
+        for name, (path, box, packed) in masks_to_compute.items():
+            measure(name, path, box, packed)
 
     logger.info("NIfTI DVH: Computed DVH for %d structures", len(results))
     return results

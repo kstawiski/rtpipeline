@@ -1,0 +1,282 @@
+"""Differential and memory regression tests for direct NIfTI DVH."""
+
+from __future__ import annotations
+
+import gc
+import json
+from tempfile import SpooledTemporaryFile
+import tracemalloc
+
+import numpy as np
+import pandas as pd
+import pydicom
+from pydicom.dataset import Dataset
+from pydicom.uid import CTImageStorage
+import pytest
+import SimpleITK as sitk
+import yaml
+
+from rtpipeline import dvh, dvh_generation as gen
+from rtpipeline.course_contract import _ct_provenance
+from rtpipeline.custom_structures import CustomStructureConfig, CustomStructureProcessor, MarginConfig
+from rtpipeline.durable_progress import Binding, ProgressJournal, ResultCache
+from rtpipeline.dvh_nifti_masks import NiftiCustomStructureProcessor, PackedMask, mask_box
+from rtpipeline.dvh_rotation import prepare_rotated_dose
+
+import dvh_nifti_memory_reference as reference
+import dvh_plan_target_fixtures as fx
+from course_contract_test_utils import write_minimal_course_contract
+from robustness_prep_fixture import write_ct
+from test_dvh_rotation import rotate
+
+
+def write_mask(path, mask, ct):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = sitk.GetImageFromArray(mask.astype(np.uint8, copy=False))
+    image.CopyInformation(ct)
+    sitk.WriteImage(image, str(path))
+
+
+def make_course(root, shape, *, spacing=(1.25, 1.5, 2.0), dose_shape=(9, 24, 25),
+                dose_spacing=(1.15, 1.4, 2.05), rotate_dose=False, dose_factor=1):
+    depth, rows, columns = shape
+    course = fx.build_course(root, delivered=False, rois=[("skip", "ORGAN", (4., 14.))])
+    ct_dir = course / "DICOM/CT"
+    (ct_dir / "ct_000.dcm").unlink()
+    series_uid = write_ct(ct_dir, rows=rows, columns=columns, slices=depth, spacing=spacing)
+    refs = []
+    for path in sorted(ct_dir.glob("*.dcm")):
+        ds = pydicom.dcmread(path)
+        ds.FrameOfReferenceUID = fx.FRAME_OF_REFERENCE_UID
+        ds.ImagePositionPatient = [0., 0., float(ds.ImagePositionPatient[2])]
+        ds.save_as(path, enforce_file_format=True)
+        entry = Dataset()
+        entry.ReferencedSOPClassUID = CTImageStorage
+        entry.ReferencedSOPInstanceUID = ds.SOPInstanceUID
+        refs.append(entry)
+    ct = sitk.ReadImage([str(path) for path in sorted(ct_dir.glob("*.dcm"))])
+
+    dose_path = course / "DICOM/RTDOSE/dose.dcm"
+    dose = pydicom.dcmread(dose_path)
+    dose.NumberOfFrames, dose.Rows, dose.Columns = dose_shape
+    dx, dy, dz = dose_spacing
+    dose.PixelSpacing = [dy, dx]
+    dose.GridFrameOffsetVector = (dz * np.arange(dose_shape[0])).tolist()
+    dose.DoseGridScaling = 1.e-4
+    z, y, x = np.ogrid[tuple(slice(n) for n in dose_shape)]
+    dose.PixelData = (dose_factor * (200 + ((1921*z + 621*y + 439*x) % 14900))).astype("<u4").tobytes()
+    if rotate_dose:
+        rotate(dose, .3)
+    dose.save_as(dose_path, enforce_file_format=True)
+    rs_path = course / "DICOM/RTSTRUCT/rs.dcm"
+    structure = pydicom.dcmread(rs_path)
+    series = Dataset()
+    series.SeriesInstanceUID = series_uid
+    series.ContourImageSequence = refs
+    study = Dataset()
+    study.RTReferencedSeriesSequence = [series]
+    structure.ReferencedFrameOfReferenceSequence[0].RTReferencedStudySequence = [study]
+    for k, contour in enumerate(structure.ROIContourSequence[0].ContourSequence, start=1):
+        points = list(contour.ContourData)
+        points[2::3] = [float(k * spacing[2])] * contour.NumberOfContourPoints
+        contour.ContourData = points
+        contour.ContourImageSequence = [refs[k]]
+    structure.save_as(rs_path, enforce_file_format=True)
+    contract_path = write_minimal_course_contract(
+        course, authoritative_rtstruct=rs_path, planning_ct_dir=ct_dir)
+    # The minimal contract helper and the production header reader serialize
+    # pydicom's MultiValue tags differently. Bind the production geometry record.
+    sidecar_path = course / "NIFTI/ct.metadata.json"
+    sidecar = json.loads(sidecar_path.read_bytes())
+    sidecar.update(_ct_provenance(ct_dir))
+    sidecar_path.write_text(json.dumps(sidecar))
+    contract = json.loads(contract_path.read_bytes())
+    contract["course_contract"]["planning_ct"]["nifti_provenance"]["geometry"] = sidecar["geometry"]
+    contract_path.write_text(json.dumps(contract))
+    return course, ct, dose_path, dose
+
+
+def equality_course(root, *, rotate_dose=False):
+    shape = (13, 26, 29)
+    course, ct, dose_path, dose = make_course(root, shape, rotate_dose=rotate_dose)
+    seg = course / "Segmentation_TotalSegmentator"
+    for axis, n in enumerate(shape):
+        for side in (0, 1):
+            mask = np.zeros(shape, dtype=bool)
+            box = [slice(4, 9)] * 3
+            box[axis] = slice(n - 5, n) if side else slice(0, 5)
+            mask[tuple(box)] = True
+            write_mask(seg / f"face_{axis}_{side}.nii.gz", mask, ct)
+
+    first = np.zeros(shape, dtype=bool)
+    first[1:9, 3:12, :11] = True
+    second = np.zeros(shape, dtype=bool)
+    second[4:10, 6:15, 5:16] = True
+    write_mask(seg / "alpha.nii.gz", second, ct)  # Replaced by the later valid entry.
+    write_mask(seg / "model--total--alpha.nii.gz", first, ct)
+    write_mask(seg / "model--alpha.nii.gz", first, ct)
+    write_mask(seg / "beta.nii.gz", second, ct)
+    write_mask(seg / "skip.nii.gz", second, ct)
+    write_mask(seg / "empty.nii.gz", np.zeros(shape, dtype=bool), ct)
+    bad = sitk.Image(ct)
+    bad.SetOrigin((100., 200., 300.))
+    write_mask(seg / "rejected.nii.gz", second, bad)
+
+    config = root / "custom.yaml"
+    specifications = [
+        ("union", "union", ["alpha", "beta"], 2.5),
+        ("intersection", "intersection", ["alpha", "beta"], -1.25),
+        ("subtract", "subtract", ["alpha", "beta"], -.5),
+        ("xor", "xor", ["alpha", "beta"], 1.5),
+        ("beta", "union", ["union", "subtract"], 0),
+        ("alias", "union", ["totalalpha"], 0),
+        ("ambiguous", "union", ["TOTAL"], 0),
+        ("partial", "union", ["alpha", "empty"], 0),
+        ("missing_intersect", "intersection", ["alpha", "rejected"], 0),
+        ("skip", "union", ["total--alpha"], 0),
+        ("future", "union", ["skip"], 0),
+    ]
+    write_mask(seg / "model--total--gamma.nii.gz", second, ct)
+    config.write_text(yaml.safe_dump({"custom_structures": [
+        {"name": name, "operation": operation, "source_structures": sources, "margin": margin}
+        for name, operation, sources, margin in specifications
+    ]}))
+    return course, config, dose_path, dose
+
+
+def _file_bytes(directory, pattern):
+    return {path.name: path.read_bytes() for path in sorted(directory.glob(pattern))}
+
+
+@pytest.mark.parametrize("rotated", [False, True], ids=["axial", "rotated"])
+def test_rows_publications_and_sample_order_match_7b1f4c0(tmp_path, monkeypatch, rotated):
+    course, config, rd, dose = equality_course(tmp_path, rotate_dose=rotated)
+    grid = prepare_rotated_dose(dose) if rotated else None
+    measured_samples = []
+    original = dvh._compute_metrics_from_arrays
+
+    def capture(values, *args, **kwargs):
+        measured_samples.append((values.dtype.str, values.shape, values.tobytes()))
+        return original(values, *args, **kwargs)
+
+    monkeypatch.setattr(dvh, "_compute_metrics_from_arrays", capture)
+    monkeypatch.setattr(reference, "_compute_metrics_from_arrays", capture)
+    args = (course, config, dose, rd, 2., {"SKIP__partial"})
+    expected = reference._compute_nifti_based_dvh_7b1f4c0(*args, rotated_grid=grid)
+    expected_samples = measured_samples.copy()
+    measured_samples.clear()
+    derived = course / "metadata/dvh_derived_masks"
+    expected_files = _file_bytes(derived, "*")
+    assert len(expected_files) == 16
+    for path in derived.iterdir():
+        path.unlink()
+    actual = dvh._compute_nifti_based_dvh(*args, rotated_grid=grid)
+    assert measured_samples == expected_samples
+    assert json.dumps(gen._encode_row(actual)) == json.dumps(gen._encode_row(expected))
+    assert _file_bytes(derived, "*") == expected_files
+    by_name = {row["ROI_OriginalName"]: row for row in actual}
+    assert set(by_name) == {
+        "alpha", "beta", "total--alpha", "total--gamma", "union", "intersection",
+        "subtract", "xor", "alias", "partial", "future",
+        *(f"face_{axis}_{side}" for axis in range(3) for side in (0, 1)),
+    }
+    assert all(by_name[f"face_{axis}_{side}"]["structure_cropped"]
+               for axis in range(3) for side in (0, 1))
+    assert {row["dose_grid_coverage_status"] for row in actual} >= {"partial_grid", "fully_covered"}
+    assert any(row["_curve_data"] for row in actual)
+    assert by_name["beta"]["structure_provenance_type"] == "DERIVED_NIFTI_MASK"
+
+    # Reuse all recorded old rows and confirm the resumed order remains exact.
+    # No mask may be measured or republished on this path.
+    def forbidden(*args, **kwargs):
+        pytest.fail("a cached ROI was measured or republished")
+
+    monkeypatch.setattr(dvh, "_compute_metrics_from_arrays", forbidden)
+    monkeypatch.setattr(dvh, "publish_derived_mask", forbidden)
+    monkeypatch.setattr(gen, "roi_resume", lambda tasks, _: {
+        gen.roi_key((row["ROI_OriginalName"], "NIFTI_Direct")): row for row in expected
+    })
+    resumed = dvh._compute_nifti_based_dvh(*args, rotated_grid=grid)
+    assert json.dumps(gen._encode_row(resumed)) == json.dumps(gen._encode_row(expected))
+
+
+def test_stage_outputs_and_cache_payloads_match_7b1f4c0(tmp_path, monkeypatch):
+    course, config, _, _ = equality_course(tmp_path)
+    stage = tmp_path / "stage"
+    (stage / "metadata").mkdir(parents=True)
+    binding = Binding("1"*64, "2"*64, "3"*64)
+    names = ("dvh_metrics.xlsx", "dvh_metrics.parquet", "dvh_curves.json", "metadata/dvh_qc.json")
+
+    def read_stage(implementation, case):
+        cache = ResultCache(tmp_path / case)
+        journal = ProgressJournal(tmp_path / (case + ".jsonl"))
+        with monkeypatch.context() as patch, gen.publication(course, stage, (cache, binding, journal)):
+            patch.setattr(dvh, "_compute_nifti_based_dvh", implementation)
+            assert dvh._compute_dvh_for_course(course, config, parallel_workers=1)
+        artifacts = {name: (stage / name).read_bytes() for name in names}
+        rows = pd.read_parquet(stage / "dvh_metrics.parquet")
+        assert (rows["Segmentation_Source"] == "NIfTI_Direct").sum() == 16
+        payloads = {json.loads(path.with_name("commit.json").read_bytes())["item_key"]: path.read_bytes()
+                    for path in cache.root.glob("*/payload.json")}
+        assert len(payloads) > 17
+        return artifacts, payloads
+
+    expected = read_stage(reference._compute_nifti_based_dvh_7b1f4c0, "reference")
+    actual = read_stage(dvh._compute_nifti_based_dvh, "current")
+    assert actual == expected
+
+
+@pytest.mark.parametrize("distance", [np.hypot(1.1, 2.3), -np.hypot(1.1, 2.3), -1.1])
+@pytest.mark.parametrize("solid", [False, True], ids=["border-with-holes", "no-background"])
+def test_boxed_margin_matches_full_ct_at_cutoff(distance, solid):
+    mask = np.ones((13, 14, 17), dtype=bool)
+    if not solid:
+        mask[9:] = False
+        mask[:, 12:] = False
+        mask[:, :, 13:] = False
+        mask[2:4, 4:8, 5:9] = False
+    spacing = (1.1, 2.3, 3.7)
+    config = CustomStructureConfig("derived", "union", ["source"], MarginConfig(uniform_mm=distance))
+    expected = CustomStructureProcessor(spacing).process_custom_structure(
+        config, {"source": np.moveaxis(mask, 0, -1)})
+    with SpooledTemporaryFile(max_size=1) as spool:
+        source_box = mask_box(mask)
+        processor = NiftiCustomStructureProcessor(spacing, mask.shape, spool)
+        processor.custom_configs.append(config)
+        packed = processor.build_masks({"source": PackedMask.write(source_box, mask[source_box], spool)})
+        assert "derived" in packed
+        actual = np.zeros(mask.shape, dtype=bool)
+        actual[packed["derived"].box] = packed["derived"].unpack()
+    np.testing.assert_array_equal(actual, np.moveaxis(expected, -1, 0))
+
+
+def test_nifti_peak_does_not_track_automatic_mask_count(tmp_path):
+    shape = (48, 96, 96)
+    course, ct, rd, dose = make_course(tmp_path, shape, dose_shape=(5, 7, 8))
+    seg = course / "Segmentation_TotalSegmentator"
+    mask = np.zeros(shape, dtype=bool)
+    mask[16:19, 20:25, 25:29] = True
+    mask_path = seg / "roi_000.nii.gz"
+    write_mask(mask_path, mask, ct)
+
+    def peak(count):
+        for i in range(1, count):
+            path = seg / f"roi_{i:03}.nii.gz"
+            if not path.exists():
+                path.hardlink_to(mask_path)
+        gc.collect()
+        tracemalloc.start()
+        try:
+            rows = dvh._compute_nifti_based_dvh(course, None, dose, rd, None, set())
+            allocated = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert len(rows) == count
+        return allocated
+
+    peak(1)  # Warm lazy imports outside the compared measurements.
+    small, large = peak(10), peak(80)
+    # Returned rows add far less than 8 MiB. Retaining 70 additional bool masks
+    # adds 29.5 MiB on this grid, even with tiny regions and no DVH curves.
+    print(f"NumPy/Python allocation peaks for 10 and 80 masks: {small}, {large} bytes")
+    assert large - small < 8 * 1024**2, (small, large)
