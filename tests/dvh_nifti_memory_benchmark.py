@@ -201,8 +201,11 @@ def run_rs_custom(course, config, stage, threads):
         assert len(rows) == automatic_count + merged_count + 1
         assert rows["row_status"].eq("computed").all()
         report["measured_rows"] = len(rows)
+        digest = hashlib.sha256()
         with (course / "dvh_curves.json").open("rb") as f:
-            report["dvh_curves_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+        report["dvh_curves_sha256"] = digest.hexdigest()
     print(json.dumps(report))
 
 

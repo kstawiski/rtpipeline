@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import errno
 import hashlib
 import os
 import tempfile
@@ -272,6 +273,46 @@ def test_stage_binds_automatic_mask_metrics_to_source_bytes(tmp_path, monkeypatc
         assert row["structure_provenance_sha256"] == expected_sha256
         assert row["Volume (cm³)"] == expected["Volume (cm³)"]
         assert row["DmeanGy"] == expected["DmeanGy"]
+
+
+@pytest.mark.parametrize("failure", ["create", "write"])
+def test_unwritable_mask_snapshot_stops_the_stage(tmp_path, monkeypatch, failure):
+    shape = (7, 22, 24)
+    course, ct, rd, dose = make_course(
+        tmp_path, shape, spacing=(1., 1., 2.), dose_shape=shape, dose_spacing=(1., 1., 2.),
+    )
+    mask = np.zeros(shape, dtype=bool)
+    mask[2:4, 5:9, 6:10] = True
+    write_mask(course / "Segmentation_TotalSegmentator/automatic.nii.gz", mask, ct)
+    not_a_directory = tmp_path / "not-a-directory"
+    not_a_directory.write_bytes(b"")
+
+    class Workspace:
+        def __init__(self, **kwargs):
+            if failure == "create":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            self.name = str(not_a_directory)
+
+        def cleanup(self):
+            pass
+
+    monkeypatch.setattr(dvh, "TemporaryDirectory", Workspace)
+    with pytest.raises(OSError):
+        dvh.dvh_for_course(course, parallel_workers=1)
+    assert not (course / "dvh_metrics.parquet").exists()
+    assert not (course / ".dvh_done").exists()
+
+
+def test_unreadable_mask_is_skipped_as_in_3_0_9(tmp_path):
+    shape = (7, 22, 24)
+    course, ct, rd, dose = make_course(
+        tmp_path, shape, spacing=(1., 1., 2.), dose_shape=shape, dose_spacing=(1., 1., 2.),
+    )
+    (course / "Segmentation_TotalSegmentator").mkdir(parents=True, exist_ok=True)
+    (course / "Segmentation_TotalSegmentator/automatic.nii.gz").write_bytes(b"not a NIfTI file")
+    assert dvh._inspect_nifti_mask(
+        course / "Segmentation_TotalSegmentator/automatic.nii.gz", ct, True, None,
+    ) is None
 
 
 def test_stage_outputs_and_cache_payloads_match_7b1f4c0(tmp_path, monkeypatch):

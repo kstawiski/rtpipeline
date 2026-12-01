@@ -3204,17 +3204,33 @@ def _create_custom_structures_rtstruct(
     return create(course_dir, config_path, rs_manual, rs_auto)
 
 
+class NiftiSnapshotError(OSError):
+    """The private copy of an automatic mask could not be made (temporary storage)."""
+
+
 def _read_nifti_mask(path, ct_image):
     # SimpleITK opens a filename itself. Hash a private copy as it is written
     # so a replacement at the source path cannot change the bytes it decodes.
+    # A mask that cannot be opened is skipped, as before; a copy that cannot
+    # be written stops the course rather than silently dropping the mask.
     digest = hashlib.sha256()
-    with TemporaryDirectory() as directory:
-        snapshot = Path(directory) / path.name
-        with path.open("rb") as source, snapshot.open("wb") as output:
-            while chunk := source.read(1024 * 1024):
-                output.write(chunk)
-                digest.update(chunk)
+    try:
+        workspace = TemporaryDirectory(ignore_cleanup_errors=True)
+        snapshot = Path(workspace.name) / path.name
+    except OSError as exc:
+        raise NiftiSnapshotError(f"cannot create a private copy of {path}: {exc}") from exc
+    try:
+        with path.open("rb") as source:
+            try:
+                with snapshot.open("wb") as output:
+                    while chunk := source.read(1024 * 1024):
+                        output.write(chunk)
+                        digest.update(chunk)
+            except OSError as exc:
+                raise NiftiSnapshotError(f"cannot write a private copy of {path}: {exc}") from exc
         image = _resample_mask_to_ct_if_equivalent(sitk.ReadImage(str(snapshot)), ct_image)
+    finally:
+        workspace.cleanup()
     if image is None:
         logger.warning(
             "NIfTI DVH: rejected %s because its physical voxel grid does not match the planning CT",
@@ -3232,6 +3248,8 @@ def _inspect_nifti_mask(path, ct_image, pack, spool):
             return None
         view = sitk.GetArrayViewFromImage(image)
         box = mask_box(view)
+    except NiftiSnapshotError:
+        raise
     except Exception as exc:
         logger.debug("NIfTI DVH: Failed to load %s: %s", path, exc)
         return None
