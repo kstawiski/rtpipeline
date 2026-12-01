@@ -70,20 +70,12 @@ def _sha(raw: bytes) -> str:
 
 
 def file_sha256(path) -> str:
-    """Hash every byte, with no source filtering or newline normalization.
-
-    Goes through the opt-in file-identity digest cache (off unless
-    RTPIPELINE_DIGEST_CACHE_DIR is set), which returns the same digest.
-    """
-    try:
-        from .digest_cache import file_sha256 as _cached_file_sha256
-    except ImportError:  # run as the standalone guard-safe writer script
-        digest = hashlib.sha256()
-        with open(path, "rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-        return digest.hexdigest()
-    return _cached_file_sha256(path, chunk_size=1024 * 1024)
+    """Hash every byte, with no source filtering or newline normalization."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True)

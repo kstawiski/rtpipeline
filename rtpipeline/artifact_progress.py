@@ -13,8 +13,8 @@ import tempfile
 import uuid
 import shutil
 
-from .durable_progress import (DurableProgressError, ProgressJournal,
-                               _fsync_dir, file_sha256)
+from .digest_cache import file_sha256  # same digest; cached only when RTPIPELINE_DIGEST_CACHE_DIR is set
+from .durable_progress import DurableProgressError, ProgressJournal, _fsync_dir
 from .extraction_progress import BoundItem
 
 

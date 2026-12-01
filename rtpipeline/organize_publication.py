@@ -2,7 +2,8 @@
 import json
 from pathlib import Path
 
-from .durable_progress import file_sha256, final_result_writer
+from .digest_cache import file_sha256  # same digest; cached only when RTPIPELINE_DIGEST_CACHE_DIR is set
+from .durable_progress import final_result_writer
 
 
 MARKER = "_COURSES/.organize-progress/publication.json"
