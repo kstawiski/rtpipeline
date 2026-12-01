@@ -19,13 +19,15 @@ import json
 import logging
 import os
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional, Union
+from typing import BinaryIO, Dict, Optional, Union
 
 import numpy as np
 import pydicom
 import SimpleITK as sitk
 
+from .custom_structures import CustomStructureProcessor
 from .rtstruct_identity import assign_derived_identity, require_rtstruct_identity, validate_rtstruct_identity
 from .layout import build_course_dirs
 from .course_contract import CourseContractError, load_course_contract
@@ -721,6 +723,125 @@ def _is_rs_custom_stale(
         return True
 
 
+# Keep packed sources and completed structures in the same bounded spool.
+# Completed masks may be dependencies, and duplicate configuration names
+# replace their value at the first successful configuration's position.
+_MASK_SPOOL_LIMIT_BYTES = 16 * 1024**2
+
+
+@dataclass
+class _PackedMask:
+    shape: tuple[int, ...]
+    box: tuple[slice, ...]
+    offset: int
+    size: int
+    spool: BinaryIO
+
+    @classmethod
+    def write(cls, mask: np.ndarray, spool: BinaryIO) -> _PackedMask:
+        box = []
+        for axis in range(mask.ndim):
+            indices = np.flatnonzero(np.any(mask, axis=tuple(i for i in range(mask.ndim) if i != axis)))
+            box.append(slice(int(indices[0]), int(indices[-1]) + 1))
+        box = tuple(box)
+        packed = np.packbits(mask[box].astype(bool, copy=False), axis=None)
+        offset = spool.seek(0, os.SEEK_END)
+        spool.write(packed)
+        return cls(mask.shape, box, offset, packed.size, spool)
+
+    def any(self, axis=None, out=None):
+        # The processor checks np.any on each source. Only nonempty masks are packed.
+        return True
+
+    def unpack(self) -> np.ndarray:
+        cropped_shape = tuple(axis.stop - axis.start for axis in self.box)
+        self.spool.seek(self.offset)
+        packed = np.frombuffer(self.spool.read(self.size), dtype=np.uint8)
+        result = np.zeros(self.shape, dtype=bool)
+        result[self.box] = np.unpackbits(packed, count=int(np.prod(cropped_shape))).reshape(cropped_shape)
+        return result
+
+
+class _RTStructCustomStructureProcessor(CustomStructureProcessor):
+    """Apply the existing full-grid operations in rt-utils' (Y, X, Z) order."""
+
+    @staticmethod
+    def _combine(masks, operation):
+        result = masks[0].unpack()
+        for packed in masks[1:]:
+            operand = packed.unpack()
+            operation(result, operand, out=result)
+            del operand
+        return result
+
+    def union(self, masks):
+        return self._combine(masks, np.logical_or)
+
+    def intersection(self, masks):
+        return self._combine(masks, np.logical_and)
+
+    def subtract(self, masks):
+        if len(masks) < 2:
+            raise ValueError("Subtract operation requires at least 2 masks")
+
+        def difference(result, operand, *, out):
+            np.logical_not(operand, out=operand)
+            np.logical_and(result, operand, out=out)
+
+        return self._combine(masks, difference)
+
+    def xor(self, masks):
+        return self._combine(masks, np.logical_xor)
+
+
+def _check_unselected_roi(builder, number, *, export: bool) -> tuple[bool, np.ndarray | None]:
+    """Check a scoped ROI one plane at a time, retaining a mask only for export."""
+    from rt_utils import ds_helper, image_helper
+    from .rtstruct_geometry import (
+        ROIContourDisposition,
+        _slice_geometries,
+        rtstruct_contours_to_mask,
+        rtutils_requires_geometry_adapter,
+    )
+
+    result = builder.scopes[number]
+    if result.code:
+        raise ROIContourDisposition(result)
+    series = builder.series_data
+    contours = ds_helper.get_contour_sequence_by_roi_number(builder.builder.ds, number)
+    adapter = rtutils_requires_geometry_adapter(series)
+    if adapter:
+        # Validate every slice just as the full-volume rasterizer does.
+        shape = _slice_geometries(series)[0][:2]
+    else:
+        shape = (int(series[0].Columns), int(series[0].Rows))
+        transform = image_helper.get_patient_to_pixel_transformation_matrix(series)
+
+    has_voxels = False
+    mask = None
+    for k, image in enumerate(series):
+        data = image_helper.get_slice_contour_data(image, contours)
+        if not data:
+            continue
+        if adapter:
+            plane = rtstruct_contours_to_mask((image,), contours)[:, :, 0]
+        else:
+            plane = image_helper.get_slice_mask_from_slice_contour_data(image, data, transform)
+            if plane.shape != shape:
+                # Retain assignment semantics, including the reader's error
+                # message if inconsistent dimensions cannot broadcast.
+                assigned = np.empty(shape, dtype=bool)
+                assigned[...] = plane
+                plane = assigned
+        if plane.any():
+            has_voxels = True
+            if export:
+                if mask is None:
+                    mask = np.zeros((*shape, len(series)), dtype=bool)
+                mask[:, :, k] = plane
+    return has_voxels, mask
+
+
 def _create_custom_structures_rtstruct_unlocked(
     course_dir: Path,
     config_path: Optional[Union[str, Path]] = None,
@@ -741,7 +862,6 @@ def _create_custom_structures_rtstruct_unlocked(
     provided_auto = Path(rs_auto) if rs_auto else None
     rs_manual = contracted_manual
     try:
-        from .custom_structures import CustomStructureProcessor
         from rt_utils import RTStructBuilder
     except ImportError as exc:
         logger.warning("rt-utils not available for custom structures: %s", exc)
@@ -766,10 +886,20 @@ def _create_custom_structures_rtstruct_unlocked(
         logger.warning("Course contract has no planning CT for custom structures")
         return None
 
-    processor = CustomStructureProcessor()
+    processor = _RTStructCustomStructureProcessor()
     if config_path:
         processor.load_config(config_path)
+    spool = tempfile.SpooledTemporaryFile(max_size=_MASK_SPOOL_LIMIT_BYTES)
     try:
+        needed_sources = {source for config in processor.custom_configs for source in config.source_structures}
+        normalized_sources = {processor._normalize_name(source) for source in needed_sources} - {""}
+
+        def is_source(name: str) -> bool:
+            return name in needed_sources or any(
+                processor._normalize_name(alias) in normalized_sources
+                for alias in processor._alias_candidates(name)
+            )
+
         # rt-utils rejects any cross-series image reference, even an unused
         # historical series. The scoped reader resolves each ROI against the
         # contracted planning CT on a copy, leaving the source bytes untouched and
@@ -779,6 +909,7 @@ def _create_custom_structures_rtstruct_unlocked(
             image_array_for_rtstruct,
             place_added_rois_on_planes,
             ROIContourDisposition,
+            ScopedRTStruct,
             ambiguous_roi_names,
             rtstruct_roi_entries,
             rtstruct_roi_mask,
@@ -795,8 +926,9 @@ def _create_custom_structures_rtstruct_unlocked(
 
         existing_names: set[str] = set()
         manual_roi_names: set[str] = set()
-        available_masks: Dict[str, np.ndarray] = {}
-        custom_model_mask_cache: Dict[str, Optional[np.ndarray]] = {}
+        # Keep names of other readable ROIs for the processor's diagnostics.
+        available_masks: Dict[str, Optional[_PackedMask]] = {}
+        custom_model_mask_cache: Dict[str, Optional[_PackedMask]] = {}
         ct_image: Optional[sitk.Image] = None
         # Every ROI an integration source offered but this stage could not read,
         # with the reason. These stay unavailable: recording them is what keeps a
@@ -822,7 +954,7 @@ def _create_custom_structures_rtstruct_unlocked(
                 ct_image = None
             return ct_image
 
-        def _custom_model_mask(roi_name: str, model_name: str) -> Optional[np.ndarray]:
+        def _custom_model_mask(roi_name: str, model_name: str) -> Optional[_PackedMask]:
             """Load a mask from Segmentation_CustomModels/<model_name>/<mask_name>.nii.gz"""
             cache_key = f"{model_name}:{roi_name}".lower()
             if cache_key in custom_model_mask_cache:
@@ -859,8 +991,9 @@ def _create_custom_structures_rtstruct_unlocked(
                 custom_model_mask_cache[cache_key] = None
                 return None
 
-            custom_model_mask_cache[cache_key] = mask
-            return mask
+            packed = _PackedMask.write(mask, spool) if np.any(mask) else None
+            custom_model_mask_cache[cache_key] = packed
+            return packed
 
         def _harvest_custom_model_masks() -> None:
             """Harvest all masks from Segmentation_CustomModels and add to RS_custom.dcm"""
@@ -884,12 +1017,13 @@ def _create_custom_structures_rtstruct_unlocked(
                         logger.debug("CustomModel ROI %s already exists, skipping", prefixed_name)
                         continue
 
-                    mask = _custom_model_mask(roi_name, model_name)
-                    if mask is None or not np.any(mask):
+                    packed = _custom_model_mask(roi_name, model_name)
+                    if packed is None:
                         logger.debug("CustomModel mask %s/%s is empty, skipping", model_name, roi_name)
                         continue
 
                     try:
+                        mask = packed.unpack()
                         cropped_flag = mask_is_cropped(mask)
                         final_name = prefixed_name
                         if cropped_flag:
@@ -898,15 +1032,17 @@ def _create_custom_structures_rtstruct_unlocked(
 
                         _add_roi_with_unique_number(
                             rtstruct,
-                            mask=mask.astype(bool),
+                            mask=mask,
                             name=final_name,
                             color=[0, 128, 255],
                         )
                         existing_names.add(final_name)
-                        available_masks[final_name] = mask
+                        available_masks[final_name] = packed if is_source(final_name) else None
                         logger.info("Added CustomModel structure: %s from %s", final_name, model_name)
                     except Exception as exc:
                         logger.warning("Failed to add CustomModel ROI %s: %s", prefixed_name, exc)
+                    finally:
+                        mask = None
 
         def _record_unread(roi_name: str, label: str, code: str, detail: str) -> None:
             """Keep the first reason an ROI could not be read from a source."""
@@ -944,8 +1080,20 @@ def _create_custom_structures_rtstruct_unlocked(
                     if label.startswith("base:"):
                         existing_names.add(roi_name)
                     continue
+                selected = is_source(roi_name)
+                already_present = roi_name in existing_names
+                export = add_missing and not already_present
+                mask = None
                 try:
-                    mask = rtstruct_roi_mask(builder, roi_name, roi_number=roi_number)
+                    by_number = getattr(builder, "get_roi_mask_by_number", None)
+                    if (not selected
+                            and getattr(by_number, "__func__", None) is ScopedRTStruct.get_roi_mask_by_number):
+                        # Other base ROIs need only a read disposition. Other
+                        # integration ROIs still need their legacy contour export.
+                        has_voxels, mask = _check_unselected_roi(builder, roi_number, export=export)
+                    else:
+                        mask = rtstruct_roi_mask(builder, roi_name, roi_number=roi_number)
+                        has_voxels = mask is not None and np.any(mask)
                 except Exception as exc:
                     # A disposition is a statement about this ROI's own geometry
                     # and an unexpected error is a failure to read it. Neither is
@@ -965,7 +1113,7 @@ def _create_custom_structures_rtstruct_unlocked(
                             f"{type(exc).__name__}: {exc}",
                         )
                     continue
-                if mask is None or not np.any(mask):
+                if not has_voxels:
                     # An empty rasterisation of a bound contour is an unread ROI,
                     # not a measured absence, so it is reported rather than filled
                     # in from a same-name automatic mask.
@@ -978,13 +1126,12 @@ def _create_custom_structures_rtstruct_unlocked(
                         "the bound contour produced no voxels on the planning CT grid",
                     )
                     continue
-                mask_bool = mask.astype(bool)
                 unread_source_rois.pop(roi_name, None)
-                available_masks.setdefault(roi_name, mask_bool)
-                already_present = roi_name in existing_names
-                if add_missing and not already_present:
+                if roi_name not in available_masks:
+                    available_masks[roi_name] = _PackedMask.write(mask, spool) if selected else None
+                if export:
                     try:
-                        _add_roi_with_unique_number(rtstruct, mask=mask_bool, name=roi_name)
+                        _add_roi_with_unique_number(rtstruct, mask=mask.astype(bool, copy=False), name=roi_name)
                         existing_names.add(roi_name)
                     except Exception as exc:
                         logger.debug("Unable to add ROI %s from %s: %s", roi_name, label, exc)
@@ -1003,6 +1150,7 @@ def _create_custom_structures_rtstruct_unlocked(
             try:
                 manual_builder = create_scoped_rtstruct(ct_dir, Path(rs_manual))
                 _harvest_masks(manual_builder, "manual", add_missing=True)
+                del manual_builder
             except Exception as exc:
                 logger.warning("Failed to integrate manual structures: %s", exc)
 
@@ -1010,6 +1158,7 @@ def _create_custom_structures_rtstruct_unlocked(
             try:
                 auto_builder = create_scoped_rtstruct(ct_dir, Path(rs_auto))
                 _harvest_masks(auto_builder, "auto", add_missing=True)
+                del auto_builder
             except Exception as exc:
                 logger.warning("Failed to integrate auto structures: %s", exc)
 
@@ -1050,12 +1199,9 @@ def _create_custom_structures_rtstruct_unlocked(
                 )
                 fallback_builder = None
             if fallback_builder is not None:
-                needed_sources = {
-                    source
-                    for config in processor.custom_configs
-                    for source in config.source_structures
-                }
+                fallback_mask = None
                 for source_name in sorted(needed_sources):
+                    fallback_mask = None
                     if source_name in available_masks:
                         continue
                     base_outcome = source_scope_outcomes.get(source_name, {})
@@ -1075,7 +1221,7 @@ def _create_custom_structures_rtstruct_unlocked(
                         continue
                     if fallback_mask is None or not np.any(fallback_mask):
                         continue
-                    available_masks[source_name] = fallback_mask.astype(bool)
+                    available_masks[source_name] = _PackedMask.write(fallback_mask, spool)
                     custom_source_fallback_origins[source_name] = {
                         "origin": str(fallback_label),
                         "base_code": str(base_outcome.get("code") or ""),
@@ -1087,6 +1233,7 @@ def _create_custom_structures_rtstruct_unlocked(
                         source_name, fallback_label, base_source,
                         base_outcome.get("code") or "absent",
                     )
+                del fallback_builder, fallback_mask
 
         ct_image = _ensure_ct_image()
         if ct_image is None:
@@ -1111,8 +1258,15 @@ def _create_custom_structures_rtstruct_unlocked(
                     "CUSTOM_SOURCE_GEOMETRY_UNRESOLVED: " + custom_config.name
                     + " (unavailable in every source: " + ", ".join(unavailable) + ")"
                 )
-        custom_masks = processor.process_all_custom_structures(
-            available_masks, ambiguous_roi_names=ambiguous_dependencies)
+        custom_masks = {}
+        for config in processor.custom_configs:
+            mask = processor.process_custom_structure(
+                config, available_masks, ambiguous_roi_names=ambiguous_dependencies
+            )
+            if mask is not None:
+                packed = _PackedMask.write(mask, spool)
+                custom_masks[config.name] = available_masks[config.name] = packed
+            del mask
         partial_map = getattr(processor, "partial_structures", {})
         structure_outcomes = {
             str(name): dict(value)
@@ -1133,7 +1287,8 @@ def _create_custom_structures_rtstruct_unlocked(
                     outcome["fallback_segment_origins"] = used_fallbacks
         warning_entries = []
 
-        for name, mask in custom_masks.items():
+        for name, packed in custom_masks.items():
+            mask = packed.unpack()
             missing_sources = partial_map.get(name, [])
             cropped_flag = mask_is_cropped(mask)
             final_name = name
@@ -1164,7 +1319,7 @@ def _create_custom_structures_rtstruct_unlocked(
             try:
                 _add_roi_with_unique_number(
                     rtstruct,
-                    mask=mask.astype(bool),
+                    mask=mask,
                     name=final_name,
                     color=[255, 0, 0],
                 )
@@ -1174,6 +1329,8 @@ def _create_custom_structures_rtstruct_unlocked(
                 outcome["detail"] = f"RTSTRUCT publication failed: {type(exc).__name__}: {exc}"
                 outcome["realized_name"] = None
                 logger.warning("Failed to add custom structure %s: %s", final_name, exc)
+            finally:
+                del mask
 
         if warning_entries:
             try:
@@ -1297,6 +1454,8 @@ def _create_custom_structures_rtstruct_unlocked(
         error = CustomStructureRTStructError(course_dir, roi_names, exc)
         logger.error("Failed to create custom structures RTSTRUCT: %s", error)
         raise error from exc
+    finally:
+        spool.close()
 
 
 def _create_custom_structures_rtstruct(

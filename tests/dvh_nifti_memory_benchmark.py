@@ -95,6 +95,117 @@ def run(root, config, threads):
                       "total_rows": len(table), "dvh_threads": threads}))
 
 
+def prepare_rs_custom(root, scale, cases):
+    """Make one CT/dose template and publish polygonal automatic ROIs."""
+    import numpy as np
+    import pydicom
+    from pydicom.dataset import Dataset
+    import dvh_plan_target_fixtures as fx
+    from test_dvh_nifti_memory import make_course
+
+    shape = (300 // scale, 512 // scale, 512 // scale)
+    spacing = (scale, scale, 2 * scale)
+    course, _, _, _ = make_course(
+        root / "template", shape, spacing=spacing, dose_shape=(201, 172, 172),
+        dose_spacing=(3, 3, 3), dose_factor=55,
+    )
+    manual = pydicom.dcmread(course / "DICOM/RTSTRUCT/rs.dcm")
+    rng = np.random.default_rng(624)
+    specifications = dict(TREATMENT_ROIS)
+    for i in range(120 - len(specifications)):
+        center = rng.uniform((85, 145, 130), (510, 365, 382))
+        radii = rng.uniform((12, 9, 8), (60, 48, 55))
+        specifications[f"roi_{i:03d}"] = (center, radii)
+    rtstruct = fx._file_dataset(course / "RS_auto.dcm", str(manual.SOPClassUID), fx.OTHER_RTSTRUCT_UID)
+    rtstruct.Modality = "RTSTRUCT"
+    rtstruct.StructureSetLabel = "SYNTH_AUTO"
+    rtstruct.FrameOfReferenceUID = fx.FRAME_OF_REFERENCE_UID
+    rtstruct.ReferencedFrameOfReferenceSequence = manual.ReferencedFrameOfReferenceSequence
+    refs = rtstruct.ReferencedFrameOfReferenceSequence[0].RTReferencedStudySequence[0].RTReferencedSeriesSequence[0].ContourImageSequence
+    rois, roi_contours, observations = [], [], []
+    angles = np.linspace(0, 2 * np.pi, 12, endpoint=False)
+    for number, (name, (center, radii)) in enumerate(specifications.items(), 1):
+        z, y, x = center
+        rz, ry, rx = radii
+        roi = Dataset()
+        roi.ROINumber = number
+        roi.ROIName = name
+        roi.ReferencedFrameOfReferenceUID = fx.FRAME_OF_REFERENCE_UID
+        roi.ROIGenerationAlgorithm = "AUTOMATIC"
+        rois.append(roi)
+        item = Dataset()
+        item.ReferencedROINumber = number
+        contours = []
+        for k in range(0, shape[0], 4 // scale):
+            plane_z = k * spacing[2]
+            if abs(plane_z - z) >= .98 * rz:
+                continue
+            radius_fraction = np.sqrt(1 - ((plane_z - z) / rz)**2)
+            vertices = np.column_stack((
+                x + radius_fraction * rx * np.cos(angles),
+                y + radius_fraction * ry * np.sin(angles),
+                np.full(len(angles), plane_z),
+            )).round(6)
+            contour = Dataset()
+            contour.ContourGeometricType = "CLOSED_PLANAR"
+            contour.NumberOfContourPoints = len(angles)
+            contour.ContourData = vertices.ravel().tolist()
+            contour.ContourImageSequence = [refs[k]]
+            contours.append(contour)
+        assert len(contours) >= 2, name
+        item.ContourSequence = contours
+        roi_contours.append(item)
+        obs = Dataset()
+        obs.ObservationNumber = number
+        obs.ReferencedROINumber = number
+        obs.RTROIInterpretedType = "ORGAN"
+        observations.append(obs)
+
+    for key in cases:
+        count = int(key.rsplit("-", 1)[-1])
+        assert len(TREATMENT_ROIS) <= count <= len(rois)
+        target = root / key / course.parent.name / course.name
+        shutil.copytree(course, target, copy_function=os.link)
+        rtstruct.StructureSetROISequence = rois[:count]
+        rtstruct.ROIContourSequence = roi_contours[:count]
+        rtstruct.RTROIObservationsSequence = observations[:count]
+        rtstruct.save_as(target / "RS_auto.dcm", enforce_file_format=True)
+
+
+def run_rs_custom(course, config, stage, threads):
+    import hashlib
+    import pandas as pd
+    import pydicom
+    from rtpipeline import custom_structures_rtstruct as custom
+
+    assert not (course / "RS_custom.dcm").exists(), "benchmark requires a fresh course"
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    logging.info("RS_custom producer is %s", custom.__file__)
+    automatic = course / "RS_auto.dcm"
+    if stage == "builder":
+        assert custom._create_custom_structures_rtstruct(
+            course, config, course / "DICOM/RTSTRUCT/rs.dcm", automatic,
+        )
+    else:
+        from rtpipeline import dvh
+
+        assert dvh.dvh_for_course(course, config, parallel_workers=threads)
+    automatic_count = len(pydicom.dcmread(automatic).StructureSetROISequence)
+    output = course / "RS_custom.dcm"
+    merged_count = len(pydicom.dcmread(output).StructureSetROISequence)
+    assert merged_count == automatic_count + 6, (merged_count, automatic_count)
+    report = {"stage": stage, "automatic_rois": automatic_count, "merged_rois": merged_count,
+              "rs_custom_sha256": hashlib.sha256(output.read_bytes()).hexdigest()}
+    if stage == "dvh":
+        rows = pd.read_parquet(course / "dvh_metrics.parquet")
+        assert len(rows) == automatic_count + merged_count + 1
+        assert rows["row_status"].eq("computed").all()
+        report["measured_rows"] = len(rows)
+        with (course / "dvh_curves.json").open("rb") as f:
+            report["dvh_curves_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
+    print(json.dumps(report))
+
+
 def _sample_rss(pid):
     for line in Path(f"/proc/{pid}/status").read_text().splitlines():
         if line.startswith("VmRSS:"):
@@ -141,6 +252,15 @@ def main():
     measure.add_argument("course", type=Path)
     measure.add_argument("config", type=Path)
     measure.add_argument("--threads", type=int, default=1)
+    rs_prep = tasks.add_parser("prepare-rs-custom")
+    rs_prep.add_argument("root", type=Path)
+    rs_prep.add_argument("scale", type=int, choices=(1, 2))
+    rs_prep.add_argument("cases", nargs="+")
+    rs_run = tasks.add_parser("run-rs-custom")
+    rs_run.add_argument("course", type=Path)
+    rs_run.add_argument("config", type=Path)
+    rs_run.add_argument("stage", choices=("builder", "dvh"))
+    rs_run.add_argument("--threads", type=int, default=1)
     monitor = tasks.add_parser("sample")
     monitor.add_argument("output", type=Path)
     monitor.add_argument("command", nargs=argparse.REMAINDER)
@@ -149,6 +269,10 @@ def main():
         prepare(args.root, args.scale, args.cases)
     elif args.task == "run":
         run(args.course, args.config, args.threads)
+    elif args.task == "prepare-rs-custom":
+        prepare_rs_custom(args.root, args.scale, args.cases)
+    elif args.task == "run-rs-custom":
+        run_rs_custom(args.course, args.config, args.stage, args.threads)
     else:
         return sample(args.output, args.command)
 

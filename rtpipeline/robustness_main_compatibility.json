@@ -1,5 +1,5 @@
 {
-  "compatible_sources_sha256": "ea601eaf0b0212e970febe65bc0cf4c58630db5ebfee84eb844349b99ea9f164",
+  "compatible_sources_sha256": "28b3e08a9e8b518f59537cde2bdb964d3e70798933d5386f2f025215294012b4",
   "course_classes": [
     "dicom_ct_rtstruct"
   ],
