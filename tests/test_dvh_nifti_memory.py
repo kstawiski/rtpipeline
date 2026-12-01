@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import os
+import tempfile
 import json
 from tempfile import SpooledTemporaryFile
 import tracemalloc
@@ -19,7 +20,7 @@ import pytest
 import SimpleITK as sitk
 import yaml
 
-from rtpipeline import dvh, dvh_generation as gen
+from rtpipeline import dvh, dvh_generation as gen, dvh_nifti_masks
 from rtpipeline.course_contract import _ct_provenance
 from rtpipeline.custom_structures import CustomStructureConfig, CustomStructureProcessor, MarginConfig
 from rtpipeline.durable_progress import Binding, ProgressJournal, ResultCache
@@ -151,6 +152,19 @@ def _file_bytes(directory, pattern):
     return {path.name: path.read_bytes() for path in sorted(directory.glob(pattern))}
 
 
+def capture_mask_spools(monkeypatch):
+    spools = []
+    create = tempfile.SpooledTemporaryFile
+
+    def capture(*args, **kwargs):
+        spool = create(*args, **kwargs)
+        spools.append(spool)
+        return spool
+
+    monkeypatch.setattr(tempfile, "SpooledTemporaryFile", capture)
+    return spools
+
+
 @pytest.mark.parametrize("rotated", [False, True], ids=["axial", "rotated"])
 def test_rows_publications_and_sample_order_match_7b1f4c0(tmp_path, monkeypatch, rotated):
     course, config, rd, dose = equality_course(tmp_path, rotate_dose=rotated)
@@ -173,7 +187,12 @@ def test_rows_publications_and_sample_order_match_7b1f4c0(tmp_path, monkeypatch,
     assert len(expected_files) == 16
     for path in derived.iterdir():
         path.unlink()
-    actual = dvh._compute_nifti_based_dvh(*args, rotated_grid=grid)
+    monkeypatch.setattr(dvh_nifti_masks, "SPOOL_LIMIT_BYTES", 1)
+    with monkeypatch.context() as patch:
+        spools = capture_mask_spools(patch)
+        actual = dvh._compute_nifti_based_dvh(*args, rotated_grid=grid)
+    spool, = spools
+    assert spool._rolled, "the NIfTI packed-mask spool stayed in memory"
     assert measured_samples == expected_samples
     assert json.dumps(gen._encode_row(actual)) == json.dumps(gen._encode_row(expected))
     assert _file_bytes(derived, "*") == expected_files

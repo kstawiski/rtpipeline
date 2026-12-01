@@ -15,7 +15,7 @@ from rt_utils import image_helper
 
 from rtpipeline import custom_structures_rtstruct as custom, rtstruct_geometry
 import dvh_plan_target_fixtures as fx
-from test_dvh_nifti_memory import make_course, write_mask
+from test_dvh_nifti_memory import capture_mask_spools, make_course, write_mask
 
 
 _BASE = "27f4ad1c27be5a2c62416fdf73b4d2b8a677b237"
@@ -128,8 +128,12 @@ def test_rs_custom_publication_matches_27f4ad1(custom_course, base_auto, monkeyp
         old = _build(baseline, course, manual, auto, config)
         old_warnings = [record.getMessage() for record in caplog.records]
         caplog.clear()
-        new = _build(custom, course, manual, auto, config)
+        with monkeypatch.context() as patch:
+            spools = capture_mask_spools(patch)
+            new = _build(custom, course, manual, auto, config)
         new_warnings = [record.getMessage() for record in caplog.records]
+    spool, = spools
+    assert spool._rolled, "the RS_custom packed-mask spool stayed in memory"
     assert old[0] == new[0]
     assert old[1] == new[1]
     assert old[2] == new[2]
