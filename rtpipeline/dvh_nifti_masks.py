@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import ceil, isfinite
 from typing import BinaryIO, Callable
+from weakref import ref
 
 import numpy as np
 
@@ -75,6 +76,7 @@ class NiftiCustomStructureProcessor(CustomStructureProcessor):
         super().__init__(spacing)
         self.ct_shape = ct_shape
         self.spool = spool
+        self._combined_mask = None
 
     def source_candidates(self, names):
         requested = {source for config in self.custom_configs for source in config.source_structures}
@@ -101,13 +103,14 @@ class NiftiCustomStructureProcessor(CustomStructureProcessor):
                           for axis in zip(*(mask.box for mask in masks)))
         result = np.zeros(_shape(self._box), dtype=bool)
         result[_relative(masks[0].box, self._box)] = masks[0].unpack()
-        if len(masks) == 1:
-            return result
-        workspace = np.zeros_like(result)
-        for mask in masks[1:]:
-            workspace.fill(False)
-            workspace[_relative(mask.box, self._box)] = mask.unpack()
-            operation(result, workspace, out=result)
+        if len(masks) > 1:
+            workspace = np.zeros_like(result)
+            for mask in masks[1:]:
+                workspace.fill(False)
+                workspace[_relative(mask.box, self._box)] = mask.unpack()
+                operation(result, workspace, out=result)
+        # Keep the crop coordinates tied to this array without retaining it.
+        self._combined_mask = (ref(result), self._box)
         return result
 
     def union(self, masks):
@@ -130,6 +133,9 @@ class NiftiCustomStructureProcessor(CustomStructureProcessor):
         return self._combine(masks, np.logical_xor)
 
     def apply_margin(self, mask, margin):
+        if self.spacing is None:
+            return super().apply_margin(mask, margin)
+
         # Match CustomStructureProcessor's effective scalar margin.
         distance = margin.uniform_mm
         if distance is None:
@@ -138,7 +144,10 @@ class NiftiCustomStructureProcessor(CustomStructureProcessor):
         if distance == 0:
             return mask
 
-        tight = mask_box(mask, getattr(self, "_box", None))
+        combined = self._combined_mask
+        box = combined[1] if combined is not None and combined[0]() is mask else None
+        grid_shape = self.ct_shape if box is not None else mask.shape
+        tight = mask_box(mask, box)
         if tight is None:
             result = super().apply_margin(np.moveaxis(mask, 0, -1), margin)
             return np.moveaxis(result, -1, 0)
@@ -153,17 +162,22 @@ class NiftiCustomStructureProcessor(CustomStructureProcessor):
         if (not isfinite(distance)
                 or any(not (_MIN_EDT_SPACING_MM <= step <= _MAX_EDT_SPACING_MM
                             and (length - 1) * step <= _MAX_EDT_SPAN_MM)
-                       for length, step in zip(self.ct_shape, spacing))):
+                       for length, step in zip(grid_shape, spacing))):
             # Outside physical spacing and span bounds, retain the full-grid
             # transform's floating-point behaviour.
-            halo = self.ct_shape
+            halo = grid_shape
         else:
             halo = tuple(ceil(min(length, abs(distance) / step)) + 1
-                         for length, step in zip(self.ct_shape, spacing))
+                         for length, step in zip(grid_shape, spacing))
         expanded = tuple(slice(max(0, s.start - pad), min(length, s.stop + pad))
-                         for s, pad, length in zip(tight, halo, self.ct_shape))
+                         for s, pad, length in zip(tight, halo, grid_shape))
         region = np.zeros(_shape(expanded), dtype=bool)
-        region[_relative(tight, expanded)] = mask[_relative(tight, self._box)]
-        self._box = expanded
-        result = super().apply_margin(np.moveaxis(region, 0, -1), margin)
-        return np.moveaxis(result, -1, 0)
+        region[_relative(tight, expanded)] = mask[tight if box is None else _relative(tight, box)]
+        result = np.moveaxis(super().apply_margin(np.moveaxis(region, 0, -1), margin), -1, 0)
+        if box is not None:
+            self._box = expanded
+            return result
+
+        full_mask = np.zeros(grid_shape, dtype=result.dtype)
+        full_mask[expanded] = result
+        return full_mask

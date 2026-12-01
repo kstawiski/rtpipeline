@@ -388,6 +388,33 @@ def test_direct_margin_of_empty_mask_matches_base(margin_mm):
     np.testing.assert_array_equal(actual, np.moveaxis(expected, -1, 0))
 
 
+@pytest.mark.parametrize("spacing,build_first,margin_mm", [
+    pytest.param((1., 1., 2.), False, 2., id="fresh-processor"),
+    pytest.param(None, False, 2., id="without-spacing"),
+    pytest.param((1., 1., 2.), True, 1., id="after-build"),
+])
+def test_direct_margin_of_nonempty_mask_matches_base(spacing, build_first, margin_mm):
+    shape = (10, 12, 14)
+    mask = np.zeros(shape, dtype=bool)
+    mask[-3:, -3:, -3:] = True
+    margin = MarginConfig(uniform_mm=margin_mm)
+    expected = CustomStructureProcessor(spacing).apply_margin(np.moveaxis(mask, 0, -1), margin)
+    with SpooledTemporaryFile() as spool:
+        processor = NiftiCustomStructureProcessor(spacing, shape, spool)
+        if build_first:
+            source = np.zeros(shape, dtype=bool)
+            source[2, 2, 2] = True
+            box = mask_box(source)
+            processor.custom_configs.append(CustomStructureConfig("derived", "union", ["src"]))
+            assert "derived" in processor.build_masks({"src": PackedMask.write(box, source[box], spool)})
+        actual = processor.apply_margin(mask, margin)
+
+    if spacing is None:
+        assert actual is mask
+    assert actual.dtype == expected.dtype
+    np.testing.assert_array_equal(actual, np.moveaxis(expected, -1, 0))
+
+
 def test_build_masks_clears_outcomes_for_reused_processor():
     mask = np.ones((3, 3, 3), dtype=bool)
     with SpooledTemporaryFile() as spool:
