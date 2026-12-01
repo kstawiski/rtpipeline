@@ -291,9 +291,9 @@ def cache_dir() -> Path | None:
 
 
 def _hash_stream(stream: BinaryIO, algorithm: str, chunk_size: int) -> tuple[str, int]:
-    """Stream-hash an open binary file object to EOF, returning ``(hexdigest, bytes_read)``."""
+    """Hash an open binary file to EOF, using one whole-file read for nonpositive sizes."""
     if chunk_size <= 0:
-        raise ValueError("chunk_size must be positive")
+        chunk_size = -1
     hasher = _new_hasher(algorithm)
     total = 0
     while True:

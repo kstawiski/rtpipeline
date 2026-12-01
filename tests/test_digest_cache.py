@@ -1016,6 +1016,47 @@ def _make_mountinfo_for_device(st_dev: int, fs_type: str, mount_point: str = "/"
     )
 
 
+@pytest.mark.parametrize("mode", ["off", "miss", "hit"])
+@pytest.mark.parametrize("chunk", [-1, 0])
+@pytest.mark.parametrize("algorithm", ["sha256", "md5"])
+def test_nonpositive_chunk_hashes_whole_file(tmp_path, monkeypatch, algorithm, chunk, mode):
+    from rtpipeline import utils
+
+    target = tmp_path / "target.bin"
+    data = b"hello world\n"
+    target.write_bytes(data)
+    expected = hashlib.new(algorithm, data, usedforsecurity=False).hexdigest()
+    helper = getattr(utils, f"file_{algorithm}")
+    counter = _ReadCounter(monkeypatch)
+
+    if mode != "off":
+        st = target.stat()
+        dev = st.st_dev
+        # Age the target without changing the actual clock or the shard timestamps.
+        aged_ns = min(st.st_mtime_ns, st.st_ctime_ns) - 4_000_000_000
+        real_fstat = os.fstat
+
+        def aged_fstat(fd):
+            current = real_fstat(fd)
+            if (current.st_dev, current.st_ino) == (dev, st.st_ino):
+                return _clone_stat_result(current, st_mtime_ns=aged_ns, st_ctime_ns=aged_ns)
+            return current
+
+        monkeypatch.setattr(os, "fstat", aged_fstat)
+        monkeypatch.setattr(digest_cache, "_read_mountinfo",
+                            lambda: _make_mountinfo_for_device(dev, "ext4"))
+        monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(tmp_path / "cache"))
+    if mode == "hit":
+        assert helper(target) == expected
+
+    reads_before = counter.calls
+    assert helper(target, chunk=chunk) == expected
+    assert counter.calls - reads_before == (0 if mode == "hit" else 1)
+    if mode == "miss":
+        assert helper(target, chunk=chunk) == expected
+        assert counter.calls == reads_before + 1
+
+
 def test_other_device_file_never_stored_and_always_hashed(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
