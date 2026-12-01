@@ -4,17 +4,24 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import select
+import signal
 import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
+import types
 from pathlib import Path
 from typing import Callable
 
 import pytest
 
 from rtpipeline import digest_cache
+
+_INITIAL_CACHE_DIR_ENV = os.environ.get(digest_cache.CACHE_DIR_ENV)
+_INITIAL_CACHE_MODE_ENV = os.environ.get(digest_cache.CACHE_MODE_ENV)
 
 
 def _direct_sha256(path: Path) -> str:
@@ -51,7 +58,12 @@ class _ReadCounter:
 
 
 @pytest.fixture(autouse=True)
-def _clean_cache_env(monkeypatch: pytest.MonkeyPatch):
+def _clean_cache_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    if getattr(request.function, "_skip_clean_cache_env", False):
+        digest_cache.reset_process_cache()
+        yield
+        digest_cache.reset_process_cache()
+        return
     monkeypatch.delenv(digest_cache.CACHE_DIR_ENV, raising=False)
     monkeypatch.delenv(digest_cache.CACHE_MODE_ENV, raising=False)
     digest_cache.reset_process_cache()
@@ -153,13 +165,16 @@ def test_hit_matches_bytes_and_reads_no_content(
 
     # Third call from a fresh process-local index (simulates next process startup)
     digest_cache.reset_process_cache()
+    mountinfo_size = len(Path("/proc/self/mountinfo").read_bytes())
     io_before_reload = _read_proc_self_io()
     third = digest_cache.file_sha256(target)
     io_after_reload = _read_proc_self_io()
     assert third == expected
     assert counter.calls == 1  # still never read file content
-    # Reading the single ~130-byte shard is << 2 MiB target file
-    assert (io_after_reload["rchar"] - io_before_reload["rchar"]) < 16384
+    # Reading /proc/self/mountinfo once + the single ~148-byte shard is << 2 MiB target file
+    reload_rchar = io_after_reload["rchar"] - io_before_reload["rchar"]
+    assert reload_rchar < mountinfo_size + 16384
+    assert reload_rchar < (2 * 1024 * 1024) // 4
 
 
 def test_symlink_and_algorithm_key_isolation(
@@ -621,6 +636,7 @@ def _spawn_hash_worker(cache_dir: Path, paths: list[str]) -> subprocess.Popen[st
 def test_concurrency_8_processes_2000_overlapping_files(
     aged_workspace: dict[str, Path],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     conc_dir = aged_workspace["concurrency_dir"]
     all_files = sorted(conc_dir.glob("f_*.bin"))
@@ -658,7 +674,7 @@ def test_concurrency_8_processes_2000_overlapping_files(
 
     # Verify every shard parses cleanly with zero damage and all 2,000 files hit from a fresh process
     digest_cache.reset_process_cache()
-    os.environ[digest_cache.CACHE_DIR_ENV] = str(cache_dir)
+    monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cache_dir))
     io_before = _read_proc_self_io()
     for p in all_files:
         assert digest_cache.file_sha256(p) == expected[str(p)]
@@ -961,3 +977,595 @@ def test_all_connected_release_helpers_use_digest_cache_and_preserve_contracts(
     assert nifti_provenance.content_hash_matches(missing, {"nifti_sha256": expected_sha256}) is False
     assert config_dependencies.file_content_or_absent(missing) == {"state": "absent"}
     assert config_dependencies.file_content_or_absent(None) == {"state": "not-configured"}
+
+
+# ---------------------------------------------------------------------------
+# 9. Repair checks (D1-D5): filesystem allowlist, same-device rule, st_dev
+#    key check, end-to-end clock calibration & 60 s re-measurement, fork
+#    under held locks, and post-module env-leak probe
+# ---------------------------------------------------------------------------
+
+
+def _clone_stat_result(st: os.stat_result, **overrides: int | float) -> types.SimpleNamespace:
+    data = {
+        "st_mode": st.st_mode,
+        "st_ino": st.st_ino,
+        "st_dev": st.st_dev,
+        "st_nlink": st.st_nlink,
+        "st_uid": st.st_uid,
+        "st_gid": st.st_gid,
+        "st_size": st.st_size,
+        "st_atime": st.st_atime,
+        "st_mtime": st.st_mtime,
+        "st_ctime": st.st_ctime,
+        "st_atime_ns": st.st_atime_ns,
+        "st_mtime_ns": st.st_mtime_ns,
+        "st_ctime_ns": st.st_ctime_ns,
+    }
+    data.update(overrides)
+    return types.SimpleNamespace(**data)
+
+
+def _make_mountinfo_for_device(st_dev: int, fs_type: str, mount_point: str = "/") -> str:
+    maj = os.major(st_dev)
+    min_ = os.minor(st_dev)
+    other_min = min_ + 1 if min_ < 100000 else min_ - 1
+    return (
+        f"100 1 0:{other_min} / {mount_point} rw,nosuid,nodev - tmpfs hidden-underlay rw\n"
+        f"101 100 {maj}:{min_} / {mount_point} rw,nosuid,nodev - {fs_type} source:/export rw\n"
+    )
+
+
+def test_other_device_file_never_stored_and_always_hashed(
+    aged_workspace: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = aged_workspace["shard_0"]
+    same_dev_file = aged_workspace["shard_1"]
+    target_st = target.stat()
+    other_dev = target_st.st_dev + 99999
+    expected_target = _direct_sha256(target)
+    expected_same = _direct_sha256(same_dev_file)
+
+    real_fstat = os.fstat
+
+    def fstat_other_device(fd: int):
+        st = real_fstat(fd)
+        if st.st_ino == target_st.st_ino and st.st_dev == target_st.st_dev:
+            return _clone_stat_result(st, st_dev=other_dev)
+        return st
+
+    monkeypatch.setattr(os, "fstat", fstat_other_device)
+
+    # Part A: Only an other-device file is hashed -> never stored, no shard created, always read
+    cache_only_other = tmp_path / "cache_other_only"
+    monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cache_only_other))
+    counter = _ReadCounter(monkeypatch)
+
+    assert digest_cache.file_sha256(target) == expected_target
+    assert digest_cache.file_sha256(target) == expected_target
+    assert counter.calls == 2
+    assert not cache_only_other.exists() or not list(cache_only_other.glob("*.dcache"))
+
+    # Part B: Same-device file caches normally, while other-device file refuses even a
+    # pre-existing valid shard entry carrying that other st_dev.
+    cache_mixed = tmp_path / "cache_mixed"
+    cache_mixed.mkdir()
+    forged_key = (
+        "sha256",
+        other_dev,
+        target_st.st_ino,
+        target_st.st_size,
+        target_st.st_mtime_ns,
+        target_st.st_ctime_ns,
+    )
+    (cache_mixed / "shard-forged-other-dev.dcache").write_bytes(
+        digest_cache._encode_record(forged_key, "0" * 64)
+    )
+    digest_cache.reset_process_cache()
+    monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cache_mixed))
+
+    assert digest_cache.file_sha256(same_dev_file) == expected_same
+    assert digest_cache.file_sha256(same_dev_file) == expected_same
+    assert counter.calls == 3  # same-device file hit on second call
+
+    assert digest_cache.file_sha256(target) == expected_target
+    assert digest_cache.file_sha256(target) == expected_target
+    assert counter.calls == 5  # other-device file hashed from bytes every time
+
+
+def test_st_dev_in_cache_key_prevents_cross_device_collision(
+    aged_workspace: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = aged_workspace["shard_2"]
+    st = target.stat()
+    expected = _direct_sha256(target)
+
+    cache_dir = tmp_path / "stdev_key_cache"
+    cache_dir.mkdir()
+    # Target lives on cache_dir's own device (same-device gate passes), while the shard
+    # holds a valid record matching 5 fields and differing ONLY in st_dev.
+    forged_key = (
+        "sha256",
+        st.st_dev + 1,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+    )
+    (cache_dir / "shard-other-host.dcache").write_bytes(
+        digest_cache._encode_record(forged_key, "a" * 64)
+    )
+
+    monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cache_dir))
+    counter = _ReadCounter(monkeypatch)
+    # First call must miss the forged other-st_dev record and hash bytes
+    assert digest_cache.file_sha256(target) == expected
+    assert counter.calls == 1
+    # Second call must hit the newly stored record for target's own st_dev
+    assert digest_cache.file_sha256(target) == expected
+    assert counter.calls == 1
+
+
+def test_disallowed_filesystem_type_creates_no_shard_and_hashes_every_file(
+    aged_workspace: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = aged_workspace["shard_0"]
+    expected = _direct_sha256(target)
+    dev = tmp_path.stat().st_dev
+
+    # 1. fuse.sshfs disables caching, creates no shard, hashes every file, and probes mountinfo once
+    mountinfo_calls = 0
+
+    def sshfs_mountinfo() -> str:
+        nonlocal mountinfo_calls
+        mountinfo_calls += 1
+        return _make_mountinfo_for_device(dev, "fuse.sshfs")
+
+    monkeypatch.setattr(digest_cache, "_read_mountinfo", sshfs_mountinfo)
+    cache_dir = tmp_path / "sshfs_cache"
+    monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cache_dir))
+    counter = _ReadCounter(monkeypatch)
+
+    assert digest_cache.cache_enabled() is False
+    assert digest_cache.cache_dir() is None
+    assert digest_cache.file_sha256(target) == expected
+    assert digest_cache.file_sha256(target) == expected
+    assert counter.calls == 2
+    assert not cache_dir.exists()
+    assert mountinfo_calls == 1  # decision made once per process and cache folder
+
+    # 2. Other disallowed types, unreadable mountinfo, and unknown device also disable caching
+    for label, text in (
+        ("fuse.rclone", _make_mountinfo_for_device(dev, "fuse.rclone")),
+        ("fuseblk", _make_mountinfo_for_device(dev, "fuseblk")),
+        ("cifs", _make_mountinfo_for_device(dev, "cifs")),
+        ("smb3", _make_mountinfo_for_device(dev, "smb3")),
+        ("9p", _make_mountinfo_for_device(dev, "9p")),
+        ("overlay", _make_mountinfo_for_device(dev, "overlay")),
+        ("vfat", _make_mountinfo_for_device(dev, "vfat")),
+        ("unreadable", None),
+        ("missing_dev", "10 1 999:999 / / rw - ext4 /dev/null rw\n"),
+    ):
+        digest_cache.reset_process_cache()
+        monkeypatch.setattr(digest_cache, "_read_mountinfo", lambda t=text: t)
+        cdir = tmp_path / f"disallowed_{label}"
+        cdir.mkdir()
+        monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cdir))
+        c = _ReadCounter(monkeypatch)
+        assert digest_cache.cache_enabled() is False, label
+        assert digest_cache.file_sha256(target) == expected
+        assert digest_cache.file_sha256(target) == expected
+        assert c.calls == 2, label
+        assert not list(cdir.glob("*.dcache")), label
+
+    # 3. Every allowlisted type parses cleanly (including escaped spaces in mount points)
+    expected_allowlist = {"ext2", "ext3", "ext4", "xfs", "btrfs", "tmpfs", "zfs", "nfs", "nfs4"}
+    assert set(digest_cache.TRUSTED_CTIME_FILESYSTEMS) == expected_allowlist
+    for fs_type in sorted(expected_allowlist):
+        mi = (
+            f"50 1 {os.major(dev)}:{os.minor(dev)} / /mnt/my\\040share rw - {fs_type} src rw\n"
+        )
+        assert (
+            digest_cache._parse_mountinfo_fs_type(mi, dev, "/mnt/my share/root/cache") == fs_type
+        )
+
+
+def test_mtime_restored_same_size_rewrite_on_simulated_sshfs_never_cached(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p = tmp_path / "sshfs_target.bin"
+    orig_bytes = b"AAAA" * 1024
+    new_bytes = b"BBBB" * 1024
+    p.write_bytes(orig_bytes)
+
+    # Set an aged whole-second timestamp (10 s old, outside the 3 s racy window)
+    orig_sec = int(time.time()) - 10
+    orig_ns = orig_sec * 1_000_000_000
+    os.utime(p, ns=(orig_ns, orig_ns))
+
+    p_st = p.stat()
+    cache_dir = tmp_path / "sshfs_rewrite_cache"
+    dev = tmp_path.stat().st_dev
+
+    # Simulate fuse.sshfs: mountinfo reports fuse.sshfs AND fstat shows ctime == mtime at 1 s resolution
+    monkeypatch.setattr(
+        digest_cache,
+        "_read_mountinfo",
+        lambda: _make_mountinfo_for_device(dev, "fuse.sshfs"),
+    )
+    real_fstat = os.fstat
+
+    def sshfs_fstat(fd: int):
+        st = real_fstat(fd)
+        if st.st_ino == p_st.st_ino and st.st_dev == p_st.st_dev:
+            trunc_ns = (st.st_mtime_ns // 1_000_000_000) * 1_000_000_000
+            return _clone_stat_result(st, st_mtime_ns=trunc_ns, st_ctime_ns=trunc_ns)
+        return st
+
+    monkeypatch.setattr(os, "fstat", sshfs_fstat)
+    monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cache_dir))
+    counter = _ReadCounter(monkeypatch)
+
+    with open(p, "rb") as fh:
+        key_before = os.fstat(fh.fileno())
+    d1 = digest_cache.file_sha256(p)
+    assert d1 == hashlib.sha256(orig_bytes).hexdigest()
+
+    # Same-size rewrite + mtime restore: on fuse.sshfs all 6 stat fields stay identical
+    with open(p, "r+b") as fh:
+        fh.seek(0)
+        fh.write(new_bytes)
+    os.utime(p, ns=(orig_ns, orig_ns))
+
+    with open(p, "rb") as fh:
+        key_after = os.fstat(fh.fileno())
+    assert (
+        key_before.st_dev,
+        key_before.st_ino,
+        key_before.st_size,
+        key_before.st_mtime_ns,
+        key_before.st_ctime_ns,
+    ) == (
+        key_after.st_dev,
+        key_after.st_ino,
+        key_after.st_size,
+        key_after.st_mtime_ns,
+        key_after.st_ctime_ns,
+    )
+
+    d2 = digest_cache.file_sha256(p)
+    assert d2 == hashlib.sha256(new_bytes).hexdigest()
+    assert d2 != d1
+    assert counter.calls == 2
+    assert not cache_dir.exists() or not list(cache_dir.glob("*.dcache"))
+
+
+def test_clock_offset_calibration_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sec = 1_000_000_000
+    client_now = [1_800_000_100 * sec]
+    # Server clock is 5 s BEHIND the client clock.
+    server_now = [client_now[0] - 5 * sec]
+    # Target was just written on the server (0 s old on server, looks 5 s old to client!).
+    target_ts = [server_now[0]]
+
+    target = tmp_path / "calib_target.bin"
+    target.write_bytes(b"CALIB" * 512)
+    target_st = target.stat()
+    expected = _direct_sha256(target)
+
+    cache_dir = tmp_path / "calib_cache"
+    cache_fds: set[int] = set()
+    real_open = os.open
+    real_close = os.close
+    real_fstat = os.fstat
+
+    def tracking_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if str(path).startswith(str(cache_dir)):
+            cache_fds.add(fd)
+        return fd
+
+    def tracking_close(fd: int):
+        cache_fds.discard(fd)
+        return real_close(fd)
+
+    def skewed_fstat(fd: int):
+        st = real_fstat(fd)
+        if fd in cache_fds:
+            return _clone_stat_result(st, st_mtime_ns=server_now[0], st_ctime_ns=server_now[0])
+        if st.st_ino == target_st.st_ino and st.st_dev == target_st.st_dev:
+            return _clone_stat_result(st, st_mtime_ns=target_ts[0], st_ctime_ns=target_ts[0])
+        return st
+
+    monkeypatch.setattr(digest_cache, "_time_ns", lambda: client_now[0])
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "close", tracking_close)
+    monkeypatch.setattr(os, "fstat", skewed_fstat)
+    monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cache_dir))
+
+    counter = _ReadCounter(monkeypatch)
+
+    # Server age = 0 s (client age = 5 s): calibration MUST recognize it as racy and NOT store
+    assert digest_cache.file_sha256(target) == expected
+    assert digest_cache.file_sha256(target) == expected
+    assert counter.calls == 2
+
+    # Server age = 2 s (client age = 7 s): still within 3 s window on server -> NOT stored
+    target_ts[0] = server_now[0] - 2 * sec
+    assert digest_cache.file_sha256(target) == expected
+    assert digest_cache.file_sha256(target) == expected
+    assert counter.calls == 4
+
+    # Advance both clocks by 4 s -> server age is now 6 s (>= 3 s) -> stores and hits
+    client_now[0] += 4 * sec
+    server_now[0] += 4 * sec
+    assert digest_cache.file_sha256(target) == expected
+    assert digest_cache.file_sha256(target) == expected
+    assert counter.calls == 5
+
+    # Server clock AHEAD of client by +5 s: file at client_now + 1 s (4 s old on server,
+    # 1 s in client's future) MUST still be refused conservatively.
+    digest_cache.reset_process_cache()
+    cache_dir_ahead = tmp_path / "calib_cache_ahead"
+    cache_dir = cache_dir_ahead
+    server_now[0] = client_now[0] + 5 * sec
+    target_ts[0] = client_now[0] + 1 * sec
+    monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cache_dir_ahead))
+
+    assert digest_cache.file_sha256(target) == expected
+    assert digest_cache.file_sha256(target) == expected
+    assert counter.calls == 7
+
+
+def test_clock_offset_remeasured_every_60s_when_storing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sec = 1_000_000_000
+    client_now = [1_800_000_500 * sec]
+    mono_now = [0]
+    server_now = [client_now[0]]  # initially zero skew
+
+    files = []
+    file_ts: dict[int, int] = {}
+    for idx in range(3):
+        p = tmp_path / f"remeasure_{idx}.bin"
+        p.write_bytes(f"item-{idx}".encode("ascii") * 256)
+        st = p.stat()
+        files.append((p, st.st_ino, st.st_dev, _direct_sha256(p)))
+        file_ts[st.st_ino] = client_now[0] - 10 * sec
+
+    cache_dir = tmp_path / "remeasure_cache"
+    cache_fds: set[int] = set()
+    probe_opens = 0
+    real_open = os.open
+    real_close = os.close
+    real_fstat = os.fstat
+
+    def tracking_open(path, flags, *args, **kwargs):
+        nonlocal probe_opens
+        fd = real_open(path, flags, *args, **kwargs)
+        p_str = str(path)
+        if p_str.startswith(str(cache_dir)):
+            cache_fds.add(fd)
+            if ".clockprobe-" in Path(p_str).name:
+                probe_opens += 1
+        return fd
+
+    def tracking_close(fd: int):
+        cache_fds.discard(fd)
+        return real_close(fd)
+
+    def skewed_fstat(fd: int):
+        st = real_fstat(fd)
+        if fd in cache_fds:
+            return _clone_stat_result(st, st_mtime_ns=server_now[0], st_ctime_ns=server_now[0])
+        if st.st_ino in file_ts:
+            ts = file_ts[st.st_ino]
+            return _clone_stat_result(st, st_mtime_ns=ts, st_ctime_ns=ts)
+        return st
+
+    monkeypatch.setattr(digest_cache, "_time_ns", lambda: client_now[0])
+    monkeypatch.setattr(digest_cache, "_monotonic_ns", lambda: mono_now[0])
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "close", tracking_close)
+    monkeypatch.setattr(os, "fstat", skewed_fstat)
+    monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cache_dir))
+
+    counter = _ReadCounter(monkeypatch)
+
+    # t = 0 s: initial store measures offset from shard creation (0 probe files)
+    p0, ino0, _, exp0 = files[0]
+    assert digest_cache.file_sha256(p0) == exp0
+    assert probe_opens == 0
+    assert counter.calls == 1
+
+    # t = 59 s (< 60 s): storing f1 does NOT re-measure
+    mono_now[0] = 59 * sec
+    p1, ino1, _, exp1 = files[1]
+    assert digest_cache.file_sha256(p1) == exp1
+    assert probe_opens == 0
+    assert counter.calls == 2
+
+    # t = 61 s (>= 60 s): cache hit on f0 does NOT re-measure
+    mono_now[0] = 61 * sec
+    assert digest_cache.file_sha256(p0) == exp0
+    assert probe_opens == 0
+    assert counter.calls == 2
+
+    # Server clock now drifts 5 s BEHIND client; f2 was just written on server (ts = client_now - 5 s).
+    # Without re-measurement (stale delta = 0), f2 would look 5 s old and be falsely cached!
+    server_now[0] = client_now[0] - 5 * sec
+    p2, ino2, _, exp2 = files[2]
+    file_ts[ino2] = server_now[0]
+
+    assert digest_cache.file_sha256(p2) == exp2
+    assert probe_opens == 1
+    assert counter.calls == 3
+    # Temporary probe file must have been unlinked cleanly
+    assert not list(cache_dir.glob(".clockprobe-*"))
+
+    # Next store attempt 1 s later (t = 62 s): f2 was NOT stored (miss -> counter increments),
+    # and re-measurement is rate-limited to at most once every 60 s (probe_opens stays 1).
+    mono_now[0] = 62 * sec
+    assert digest_cache.file_sha256(p2) == exp2
+    assert counter.calls == 4
+    assert probe_opens == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork unavailable")
+def test_fork_while_thread_holds_store_lock_hashes_within_10s(
+    aged_workspace: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p0 = aged_workspace["shard_0"]
+    p1 = aged_workspace["shard_1"]
+    p2 = aged_workspace["shard_2"]
+    exp0 = _direct_sha256(p0)
+    exp1 = _direct_sha256(p1)
+    exp2 = _direct_sha256(p2)
+
+    for mode in ("store_lock", "stores_lock"):
+        digest_cache.reset_process_cache()
+        cache_dir = tmp_path / f"fork_lock_{mode}"
+        monkeypatch.setenv(digest_cache.CACHE_DIR_ENV, str(cache_dir))
+
+        # Populate parent store and open parent's writer shard
+        assert digest_cache.file_sha256(p0) == exp0
+        parent_store = digest_cache._get_store(str(cache_dir))
+        parent_fd = parent_store._writer_fd
+        assert parent_fd is not None
+        assert len(list(cache_dir.glob("*.dcache"))) == 1
+
+        # Track whether os.close is ever called on parent_fd inside the child
+        closed_in_child: list[int] = []
+        real_close = os.close
+
+        def tracking_close(fd: int):
+            closed_in_child.append(fd)
+            return real_close(fd)
+
+        monkeypatch.setattr(os, "close", tracking_close)
+
+        lock_obj = parent_store._lock if mode == "store_lock" else digest_cache._STORES_LOCK
+        lock_held = threading.Event()
+        release_lock = threading.Event()
+
+        def hold_lock() -> None:
+            with lock_obj:
+                lock_held.set()
+                release_lock.wait(timeout=15.0)
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        assert lock_held.wait(timeout=5.0), f"holder thread failed to acquire {mode}"
+
+        r_fd, w_fd = os.pipe()
+        pid = -1
+        try:
+            closed_in_child.clear()
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    real_close(r_fd)
+                    # Directly exercise the inherited store's lock as well as public file_sha256
+                    if mode == "store_lock":
+                        _ = parent_store.lookup(("sha256", 0, 0, 0, 0, 0))
+                    d0 = digest_cache.file_sha256(p0)
+                    d1 = digest_cache.file_sha256(p1)
+                    payload = json.dumps(
+                        {
+                            "d0": d0,
+                            "d1": d1,
+                            "parent_fd_closed": parent_fd in closed_in_child,
+                        }
+                    ).encode("ascii")
+                    os.write(w_fd, payload)
+                    real_close(w_fd)
+                    os._exit(0)
+                except BaseException:
+                    os._exit(3)
+
+            real_close(w_fd)
+            w_fd = -1
+            deadline = time.monotonic() + 10.0
+            chunks: list[bytes] = []
+            timed_out = False
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                ready, _, _ = select.select([r_fd], [], [], remaining)
+                if not ready:
+                    timed_out = True
+                    break
+                chunk = os.read(r_fd, 4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+
+            if timed_out:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                os.waitpid(pid, 0)
+                pytest.fail(f"child deadlocked after fork while {mode} was held (>10 s)")
+
+            _, status = os.waitpid(pid, 0)
+            assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, (
+                f"child failed under {mode}: status={status}"
+            )
+            result = json.loads(b"".join(chunks).decode("ascii"))
+            assert result["d0"] == exp0
+            assert result["d1"] == exp1
+            assert result["parent_fd_closed"] is False
+        finally:
+            release_lock.set()
+            holder.join(timeout=5.0)
+            monkeypatch.setattr(os, "close", real_close)
+            try:
+                real_close(r_fd)
+            except OSError:
+                pass
+            if w_fd >= 0:
+                try:
+                    real_close(w_fd)
+                except OSError:
+                    pass
+
+        # Parent descriptor remains intact and usable; child created its own distinct shard
+        assert parent_store._writer_fd == parent_fd
+        assert os.fstat(parent_fd).st_ino > 0
+        assert digest_cache.file_sha256(p2) == exp2
+        assert len(list(cache_dir.glob("*.dcache"))) == 2
+
+
+def test_z_env_var_not_leaked_after_module_tests() -> None:
+    """Runs after the rest of the module and asserts the cache env var did not leak."""
+    if _INITIAL_CACHE_DIR_ENV is None:
+        assert digest_cache.CACHE_DIR_ENV not in os.environ, (
+            f"{digest_cache.CACHE_DIR_ENV} leaked into process environment: "
+            f"{os.environ.get(digest_cache.CACHE_DIR_ENV)!r}"
+        )
+    else:
+        assert os.environ.get(digest_cache.CACHE_DIR_ENV) == _INITIAL_CACHE_DIR_ENV
+    if _INITIAL_CACHE_MODE_ENV is None:
+        assert digest_cache.CACHE_MODE_ENV not in os.environ
+    else:
+        assert os.environ.get(digest_cache.CACHE_MODE_ENV) == _INITIAL_CACHE_MODE_ENV
+
+
+test_z_env_var_not_leaked_after_module_tests._skip_clean_cache_env = True  # type: ignore[attr-defined]

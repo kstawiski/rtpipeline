@@ -1,9 +1,23 @@
 """Opt-in content-digest cache keyed by file identity.
 
 Off by default. Enable by setting ``RTPIPELINE_DIGEST_CACHE_DIR`` to a writable
-directory. Disable unconditionally (even when the directory variable is set) by
-setting ``RTPIPELINE_DIGEST_CACHE=off``. Neither variable is recorded in any
-binding, receipt, or provenance artifact.
+directory on a filesystem with a trustworthy change time. Disable
+unconditionally (even when the directory variable is set) by setting
+``RTPIPELINE_DIGEST_CACHE=off``. Neither variable is recorded in any binding,
+receipt, or provenance artifact.
+
+Filesystem and device scope:
+    * **Trusted change time only:** The cache folder's filesystem type is
+      determined once per process and per cache folder from
+      ``/proc/self/mountinfo`` (by ``major:minor`` for the mount covering the
+      cache folder). Caching is enabled only when the type is in
+      :data:`TRUSTED_CTIME_FILESYSTEMS`; any other type (including ``fuse.*``,
+      ``fuseblk``, ``cifs``, ``smb3``, ``9p``, ``overlay``) or an unreadable
+      ``/proc/self/mountinfo`` disables caching for the process.
+    * **Same filesystem only:** A digest is stored or returned from the cache
+      only when the file's ``st_dev`` equals the device of
+      ``RTPIPELINE_DIGEST_CACHE_DIR``. Any file on another device is hashed
+      from its bytes every time.
 
 Cache key (exact match on all six fields):
     ``(algorithm, st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)``
@@ -22,25 +36,31 @@ Racy-file rule & NFS clock skew:
       timestamp in the future relative to ``T_client`` yields a negative
       difference and is refused (more conservative).
     * **Server behind client** (``T_server < T_client``) or coarse server
-      timestamp granularity (e.g. 1-second truncation): when the target file
-      lives on the same filesystem (``st_dev``) as ``RTPIPELINE_DIGEST_CACHE_DIR``,
-      creating this process's exclusive shard file via ``O_CREAT | O_EXCL``
-      issues a synchronous server-side metadata creation whose ``fstat``
-      timestamps give an upper-bounded clock offset
+      timestamp granularity (e.g. 1-second truncation): because cached targets
+      always live on the same filesystem (``st_dev``) as
+      ``RTPIPELINE_DIGEST_CACHE_DIR``, creating an exclusive file via
+      ``O_CREAT | O_EXCL`` issues a synchronous server-side metadata creation
+      whose ``fstat`` timestamps give an upper-bounded clock offset
       ``delta = min(ws.st_mtime_ns, ws.st_ctime_ns) - cli_after_ns``. Comparing
       against ``ref_ns = min(cli_now_ns, cli_now_ns + delta)`` keeps the check
-      at least as conservative as the server clock in both directions.
+      at least as conservative as the server clock in both directions. The
+      offset is measured when the writer shard is created and re-measured at
+      most every 60 seconds whenever a lookup would store and the previous
+      measurement is older than 60 seconds.
 
-Store format:
+Store format & fork safety:
     Append-only directory with one uniquely named, exclusively created
     (``O_CREAT | O_EXCL``) shard file per writing process (and per child after
-    ``os.fork``). No cross-host file locks and no per-entry ``fsync``. Each
-    record is framed with a 4-byte magic, 2-byte big-endian payload length,
-    8-byte SHA-256 tag over ``magic + length + payload``, and an ASCII payload.
-    A truncated incomplete tail is ignored; any damaged record (bad magic,
-    out-of-range length, checksum mismatch, malformed payload, or another record
-    following a truncation) marks the entire shard unused so its entries are
-    never returned. Readers build the index once per process and pick up other
+    ``os.fork``). ``os.register_at_fork(after_in_child=...)`` resets module
+    locks, stores, and writer state in forked children without acquiring
+    inherited locks or closing/flushing parent descriptors. No cross-host file
+    locks and no per-entry ``fsync``. Each record is framed with a 4-byte
+    magic, 2-byte big-endian payload length, 8-byte SHA-256 tag over
+    ``magic + length + payload``, and an ASCII payload. A truncated incomplete
+    tail is ignored; any damaged record (bad magic, out-of-range length,
+    checksum mismatch, malformed payload, or another record following a
+    truncation) marks the entire shard unused so its entries are never
+    returned. Readers build the index once per process and pick up other
     processes' appends when a lookup misses.
 """
 from __future__ import annotations
@@ -63,7 +83,28 @@ CACHE_DIR_ENV = "RTPIPELINE_DIGEST_CACHE_DIR"
 CACHE_MODE_ENV = "RTPIPELINE_DIGEST_CACHE"
 
 RACY_WINDOW_NS = 3_000_000_000
+CLOCK_CALIBRATION_INTERVAL_NS = 60_000_000_000
 DEFAULT_CHUNK_SIZE = 1024 * 1024
+
+# Allowlist of filesystem types whose st_ctime is kernel- or server-maintained
+# on every data write and metadata update (including utime / SETATTR mtime
+# restores), so a same-size rewrite with restored mtime cannot keep the same key.
+TRUSTED_CTIME_FILESYSTEMS: frozenset[str] = frozenset(
+    {
+        "ext2",   # Linux native FS; kernel advances ctime on writes, truncates, and utime.
+        "ext3",   # Journaled ext2; kernel advances ctime on writes, truncates, and utime.
+        "ext4",   # Linux native FS (ns timestamps); kernel advances ctime on writes and utime.
+        "xfs",    # Linux native FS (ns timestamps); kernel advances ctime on writes and utime.
+        "btrfs",  # Linux CoW FS (ns timestamps); kernel advances ctime on writes and utime.
+        "tmpfs",  # Linux in-memory VFS (ns timestamps); kernel advances ctime on writes and utime.
+        "zfs",    # OpenZFS POSIX FS (ns timestamps); advances ctime on writes and utime.
+        "nfs",    # NFSv2/v3; server advances ctime independently of client mtime restores.
+        "nfs4",   # NFSv4; server advances ctime independently of client mtime restores.
+    }
+)
+
+_MOUNTINFO_PATH = "/proc/self/mountinfo"
+_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 
 _MAGIC = b"RDC1"
 _HEADER_STRUCT = struct.Struct(">4sH8s")
@@ -85,6 +126,127 @@ CacheKey = tuple[str, int, int, int, int, int]
 
 def _time_ns() -> int:
     return time.time_ns()
+
+
+def _monotonic_ns() -> int:
+    return time.monotonic_ns()
+
+
+def _unescape_mountinfo(text: str) -> str:
+    return _OCTAL_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), text)
+
+
+def _normalize_mount_path(path: str) -> str:
+    norm = os.path.normpath(path)
+    if norm.startswith("//") and not norm.startswith("///"):
+        norm = "/" + norm.lstrip("/")
+    return norm
+
+
+def _mount_covers_path(mount_point: str, target_path: str) -> bool:
+    if mount_point == "/":
+        return target_path.startswith("/")
+    norm_mp = mount_point.rstrip("/")
+    if not norm_mp:
+        return target_path.startswith("/")
+    return target_path == norm_mp or target_path.startswith(norm_mp + "/")
+
+
+def _read_mountinfo() -> str | None:
+    try:
+        with open(_MOUNTINFO_PATH, "r", encoding="utf-8", errors="surrogateescape") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _parse_mountinfo_fs_type(
+    mountinfo_text: str,
+    st_dev: int,
+    target_path: str | None = None,
+) -> str | None:
+    """Return the filesystem type for ``st_dev`` from ``/proc/self/mountinfo`` text.
+
+    Matches entries by ``major:minor``; among matching mounts covering
+    ``target_path``, selects the longest mount-point prefix (breaking ties in
+    favor of the later overmounted entry). If no matching ``major:minor`` entry
+    covers ``target_path`` directly, falls back to the matching ``major:minor``
+    type only when all entries for that ``major:minor`` agree on a single type.
+    Returns ``None`` on no match or ambiguity (fail-closed).
+    """
+    if not (hasattr(os, "major") and hasattr(os, "minor")):
+        return None
+    target_dev = f"{os.major(st_dev)}:{os.minor(st_dev)}"
+    resolved_target = _normalize_mount_path(target_path) if target_path is not None else None
+
+    covering_fs_type: str | None = None
+    covering_len = -1
+    dev_fs_types: set[str] = set()
+
+    for raw_line in mountinfo_text.splitlines():
+        if not raw_line:
+            continue
+        fields = raw_line.split(" ")
+        if len(fields) < 8:
+            continue
+        if fields[2] != target_dev:
+            continue
+        sep_idx = -1
+        for idx in range(6, len(fields)):
+            if fields[idx] == "-":
+                sep_idx = idx
+                break
+        if sep_idx == -1 or sep_idx + 1 >= len(fields):
+            continue
+        fs_type = _unescape_mountinfo(fields[sep_idx + 1])
+        if not fs_type:
+            continue
+        dev_fs_types.add(fs_type)
+
+        if resolved_target is not None:
+            mount_point = _normalize_mount_path(_unescape_mountinfo(fields[4]))
+            if _mount_covers_path(mount_point, resolved_target):
+                mp_len = len(mount_point)
+                if mp_len >= covering_len:
+                    covering_len = mp_len
+                    covering_fs_type = fs_type
+
+    if covering_fs_type is not None:
+        return covering_fs_type
+    if len(dev_fs_types) == 1:
+        return next(iter(dev_fs_types))
+    return None
+
+
+def _stat_existing_cache_ancestor(directory: Path) -> tuple[Path, os.stat_result] | None:
+    """Stat ``directory`` or its nearest existing ancestor without creating directories.
+
+    Walks upward only on ``FileNotFoundError`` (``ENOENT``); any other
+    ``OSError`` (e.g. ``ENOTDIR``, ``EACCES``) or an existing non-directory
+    returns ``None``.
+    """
+    current = Path(os.path.realpath(directory))
+    while True:
+        try:
+            st = os.stat(current)
+        except FileNotFoundError:
+            parent = current.parent
+            if parent == current:
+                return None
+            current = parent
+            continue
+        except OSError:
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        return current, st
+
+
+def _detect_filesystem_type(existing_path: Path, st_dev: int) -> str | None:
+    mountinfo_text = _read_mountinfo()
+    if mountinfo_text is None:
+        return None
+    return _parse_mountinfo_fs_type(mountinfo_text, st_dev, os.path.realpath(existing_path))
 
 
 def _new_hasher(algorithm: str):
@@ -111,14 +273,21 @@ def _resolve_cache_dir() -> str | None:
 
 
 def cache_enabled() -> bool:
-    """Return True when the digest cache is active in the current environment."""
-    return _resolve_cache_dir() is not None
+    """Return True when the digest cache is active and its filesystem is trusted."""
+    raw_dir = _resolve_cache_dir()
+    if raw_dir is None:
+        return False
+    return _get_store(raw_dir).cache_device() is not None
 
 
 def cache_dir() -> Path | None:
-    """Return the configured cache directory when enabled, else ``None``."""
-    resolved = _resolve_cache_dir()
-    return Path(resolved) if resolved is not None else None
+    """Return the configured cache directory when enabled on a trusted filesystem, else ``None``."""
+    raw_dir = _resolve_cache_dir()
+    if raw_dir is None:
+        return None
+    if _get_store(raw_dir).cache_device() is None:
+        return None
+    return Path(raw_dir)
 
 
 def _hash_stream(stream: BinaryIO, algorithm: str, chunk_size: int) -> tuple[str, int]:
@@ -272,6 +441,10 @@ class _DigestCacheStore:
         self.directory = directory
         self.pid = pid
         self._lock = threading.RLock()
+        self._fs_checked = False
+        self._fs_trusted = False
+        self._cache_dev: int | None = None
+        self._fs_type: str | None = None
         self._loaded = False
         self._index: dict[CacheKey, str] = {}
         self._conflicted: set[CacheKey] = set()
@@ -280,7 +453,54 @@ class _DigestCacheStore:
         self._writer_name: str | None = None
         self._writer_dev: int | None = None
         self._fs_clock_delta_ns: int | None = None
+        self._fs_clock_measured_mono_ns: int | None = None
         self._writer_disabled = False
+
+    def _reset_in_child_no_lock(self) -> None:
+        """Reset lock and state in a forked child without acquiring locks or closing parent fds."""
+        self._lock = threading.RLock()
+        self.pid = os.getpid()
+        self._fs_checked = False
+        self._fs_trusted = False
+        self._cache_dev = None
+        self._fs_type = None
+        self._loaded = False
+        self._index = {}
+        self._conflicted = set()
+        self._shards = {}
+        self._writer_fd = None
+        self._writer_name = None
+        self._writer_dev = None
+        self._fs_clock_delta_ns = None
+        self._fs_clock_measured_mono_ns = None
+        self._writer_disabled = False
+
+    def _ensure_fs_checked_locked(self) -> bool:
+        if self._fs_checked:
+            return self._fs_trusted
+        self._fs_checked = True
+        self._fs_trusted = False
+        self._cache_dev = None
+        self._fs_type = None
+
+        probed = _stat_existing_cache_ancestor(self.directory)
+        if probed is None:
+            return False
+        existing_path, st = probed
+        fs_type = _detect_filesystem_type(existing_path, st.st_dev)
+        self._fs_type = fs_type
+        if fs_type is None or fs_type not in TRUSTED_CTIME_FILESYSTEMS:
+            return False
+        self._cache_dev = int(st.st_dev)
+        self._fs_trusted = True
+        return True
+
+    def cache_device(self) -> int | None:
+        """Return the trusted cache folder's ``st_dev``, or ``None`` if caching is disabled."""
+        with self._lock:
+            if not self._ensure_fs_checked_locked():
+                return None
+            return self._cache_dev
 
     def close(self) -> None:
         with self._lock:
@@ -448,6 +668,8 @@ class _DigestCacheStore:
 
     def lookup(self, key: CacheKey) -> str | None:
         with self._lock:
+            if not self._ensure_fs_checked_locked() or key[1] != self._cache_dev:
+                return None
             if not self._loaded:
                 self._loaded = True
                 self._scan_shards_locked(skip_self_writer=False)
@@ -467,10 +689,64 @@ class _DigestCacheStore:
                 return None
             return self._index.get(key)
 
+    def _clock_offset_is_stale_locked(self) -> bool:
+        if self._fs_clock_measured_mono_ns is None:
+            return True
+        return (_monotonic_ns() - self._fs_clock_measured_mono_ns) >= CLOCK_CALIBRATION_INTERVAL_NS
+
+    def _measure_clock_offset_locked(self) -> bool:
+        if not self._ensure_fs_checked_locked() or self._cache_dev is None:
+            return False
+        host = re.sub(r"[^A-Za-z0-9._-]", "_", socket.gethostname() or "host")[:32]
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0)
+        for _ in range(8):
+            name = f".clockprobe-{host}-{self.pid}-{time.time_ns()}-{secrets.token_hex(6)}.tmp"
+            path = self.directory / name
+            try:
+                fd = os.open(path, flags, 0o600)
+            except FileExistsError:
+                continue
+            except OSError:
+                self._fs_clock_delta_ns = None
+                self._fs_clock_measured_mono_ns = _monotonic_ns()
+                return False
+            cli_after_ns = _time_ns()
+            try:
+                ps = os.fstat(fd)
+            except OSError:
+                self._fs_clock_delta_ns = None
+                self._fs_clock_measured_mono_ns = _monotonic_ns()
+                return False
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            if int(ps.st_dev) != self._cache_dev:
+                self._fs_clock_delta_ns = None
+                self._fs_clock_measured_mono_ns = _monotonic_ns()
+                self._close_writer_locked()
+                self._writer_name = None
+                self._writer_disabled = True
+                return False
+            fs_ts_ns = ps.st_mtime_ns if ps.st_mtime_ns <= ps.st_ctime_ns else ps.st_ctime_ns
+            self._fs_clock_delta_ns = fs_ts_ns - cli_after_ns
+            self._fs_clock_measured_mono_ns = _monotonic_ns()
+            return True
+        self._fs_clock_delta_ns = None
+        self._fs_clock_measured_mono_ns = _monotonic_ns()
+        return False
+
     def _ensure_writer_locked(self) -> bool:
         if self._writer_fd is not None:
             return True
         if self._writer_disabled:
+            return False
+        if not self._ensure_fs_checked_locked() or self._cache_dev is None:
             return False
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
@@ -480,7 +756,7 @@ class _DigestCacheStore:
         host = re.sub(r"[^A-Za-z0-9._-]", "_", socket.gethostname() or "host")[:32]
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND | getattr(os, "O_CLOEXEC", 0)
         for _ in range(8):
-            name = f"shard-{host}-{self.pid}-{_time_ns()}-{secrets.token_hex(6)}{_SHARD_SUFFIX}"
+            name = f"shard-{host}-{self.pid}-{time.time_ns()}-{secrets.token_hex(6)}{_SHARD_SUFFIX}"
             path = self.directory / name
             try:
                 fd = os.open(path, flags, 0o644)
@@ -496,12 +772,28 @@ class _DigestCacheStore:
                     os.close(fd)
                 except OSError:
                     pass
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                return False
+            if int(ws.st_dev) != self._cache_dev:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                self._writer_disabled = True
                 return False
             self._writer_fd = fd
             self._writer_name = name
-            self._writer_dev = ws.st_dev
+            self._writer_dev = int(ws.st_dev)
             fs_ts_ns = ws.st_mtime_ns if ws.st_mtime_ns <= ws.st_ctime_ns else ws.st_ctime_ns
             self._fs_clock_delta_ns = fs_ts_ns - cli_after_ns
+            self._fs_clock_measured_mono_ns = _monotonic_ns()
             self._shards[name] = _ShardState(
                 ino=ws.st_ino,
                 valid_offset=0,
@@ -525,6 +817,10 @@ class _DigestCacheStore:
             return False
 
         with self._lock:
+            if not self._ensure_fs_checked_locked():
+                return False
+            if int(st.st_dev) != self._cache_dev or key[1] != self._cache_dev:
+                return False
             if key in self._conflicted:
                 return False
             existing = self._index.get(key)
@@ -534,16 +830,23 @@ class _DigestCacheStore:
                     self._conflicted.add(key)
                 return False
 
+            just_opened = self._writer_fd is None
             if not self._ensure_writer_locked():
                 return False
 
+            if not just_opened and self._clock_offset_is_stale_locked():
+                if not self._measure_clock_offset_locked():
+                    return False
+
+            if self._fs_clock_delta_ns is None or int(st.st_dev) != self._writer_dev:
+                return False
+
             # Same-filesystem conservative check using server-stamped creation time.
-            fs_delta = self._fs_clock_delta_ns if st.st_dev == self._writer_dev else None
             if _is_racy(
                 st.st_mtime_ns,
                 st.st_ctime_ns,
                 client_now_ns=client_now_ns,
-                fs_clock_delta_ns=fs_delta,
+                fs_clock_delta_ns=self._fs_clock_delta_ns,
             ):
                 return False
 
@@ -577,16 +880,33 @@ _STORES_LOCK = threading.Lock()
 _STORES: dict[tuple[int, str], _DigestCacheStore] = {}
 
 
+def _reset_after_fork_in_child() -> None:
+    """Reset locks, store registry, and writer state in a forked child.
+
+    Never acquires inherited locks (which may be held by vanished parent
+    threads) and never closes or flushes inherited parent file descriptors.
+    """
+    global _STORES_LOCK, _STORES
+    old_stores = list(_STORES.values())
+    _STORES_LOCK = threading.Lock()
+    _STORES = {}
+    for store in old_stores:
+        store._reset_in_child_no_lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork_in_child)
+
+
 def _get_store(raw_dir: str) -> _DigestCacheStore:
     pid = os.getpid()
     norm_dir = os.path.abspath(raw_dir)
     store_key = (pid, norm_dir)
     with _STORES_LOCK:
-        # Clean up any stores inherited across os.fork() from a parent PID.
         stale_keys = [k for k in _STORES if k[0] != pid]
         for k in stale_keys:
             old = _STORES.pop(k)
-            old.close()
+            old._reset_in_child_no_lock()
         store = _STORES.get(store_key)
         if store is None:
             store = _DigestCacheStore(Path(norm_dir), pid)
@@ -633,6 +953,10 @@ def file_digest(
         return _hash_file_uncached(path, algorithm=algo, chunk_size=chunk_size)
 
     store = _get_store(raw_dir)
+    cache_dev = store.cache_device()
+    if cache_dev is None:
+        return _hash_file_uncached(path, algorithm=algo, chunk_size=chunk_size)
+
     with open(path, "rb") as stream:
         try:
             st_before = os.fstat(stream.fileno())
@@ -640,7 +964,7 @@ def file_digest(
             digest_hex, _ = _hash_stream(stream, algo, chunk_size)
             return digest_hex
 
-        if not stat.S_ISREG(st_before.st_mode):
+        if not stat.S_ISREG(st_before.st_mode) or int(st_before.st_dev) != cache_dev:
             digest_hex, _ = _hash_stream(stream, algo, chunk_size)
             return digest_hex
 
