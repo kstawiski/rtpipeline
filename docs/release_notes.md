@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+## 3.0.10 — 2026-12-01
+
+This is the first published release since 3.0.6. It includes the changes of 3.0.7,
+3.0.8 and 3.0.9, listed below. Measured values are the same as in 3.0.9. The DVH
+stage and the governed custom-structure builder record new code identities, so the
+workflow recomputes their outputs after an upgrade.
+
+### Memory
+
+- The DVH stage measures automatic (NIfTI) structures one at a time. It used to read
+  every TotalSegmentator mask of a course at full CT size before measuring any of
+  them; with about 120 masks on a 512 × 512 × 300 CT the masks alone took about
+  9 GiB, and one study host ran out of memory. Custom structures are now built from
+  compact copies of only the source structures their configuration names. On a
+  synthetic course of that size the stage peaks at about 5 GiB, independent of the
+  number of structures. DVH rows, their order and every value, the DVH curves, the
+  derived masks and `RS_custom.dcm` are byte-identical to 3.0.9.
+- The governed `RS_custom.dcm` builder rasterizes only the source structures the
+  configuration names and builds one custom structure at a time.
+- The DVH stage logs an upper estimate of its peak memory at the start of each
+  course, from the CT and dose grid sizes, the ROI thread count and the number of
+  candidate structures.
+
+### Repeated validation
+
+- An optional cache of file digests lets repeated workflow validations skip reading
+  files whose identity (device, inode, size, modification and change time) has not
+  changed. It is off unless `RTPIPELINE_DIGEST_CACHE_DIR` is set, caches only files on
+  the cache folder's own file system, and only on file systems with a trustworthy
+  change time (ext2, ext3, ext4, xfs, btrfs, tmpfs, zfs, nfs, nfs4). A file changed
+  less than three seconds before it was hashed is never stored.
+  `RTPIPELINE_DIGEST_CACHE=off` forces every read. Digests are the same with the
+  cache on or off.
+
 ## 3.0.9 — 2026-11-30
 
 - MR radiomics tables and checkpoints no longer make an organized course appear
