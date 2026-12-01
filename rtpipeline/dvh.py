@@ -8,6 +8,8 @@ from dataclasses import dataclass
 import hashlib
 import json
 import logging
+from math import prod
+from operator import index
 import os
 from pathlib import Path
 import re
@@ -3577,6 +3579,61 @@ def _nominal_dvh_prescription(contract):
     return aggregate_course_prescription_values(nominal_totals, sum_all=sum_all)
 
 
+def estimate_dvh_peak_bytes(
+    ct_grid_size: tuple[int, int, int],
+    dose_grid_size: tuple[int, int, int],
+    dvh_threads: int,
+) -> int:
+    """Estimate peak course RSS from (columns, rows, slices) and ROI workers.
+
+    Allow for a full-grid custom margin and a separate RTSTRUCT measurement
+    phase with concurrent dose alignment. The fixed allowance covers the
+    runtime, contour metadata and row/curve export at the calibrated workload.
+    Very large contour inventories, dose ranges or RTSTRUCT custom builds can
+    exceed a budget based on grid dimensions alone.
+    """
+    ct_x, ct_y, ct_z = map(index, ct_grid_size)
+    dose_x, dose_y, dose_z = map(index, dose_grid_size)
+    threads = index(dvh_threads)
+    if min(ct_x, ct_y, ct_z, dose_x, dose_y, dose_z, threads) < 1:
+        raise ValueError("DVH grid dimensions and thread count must be positive integers")
+
+    ct_voxels = prod((ct_x, ct_y, ct_z))
+    dose_voxels = prod((dose_x, dose_y, dose_z))
+    fixed_allowance = 1280 * 1024**2
+    dose_storage = 48 * dose_voxels
+    # SciPy's 3-D feature indices and float distances can coexist at 48
+    # bytes/voxel. Add the CT image, sampled float64 dose and mask workspace.
+    nifti_phase = 80 * ct_voxels + dose_storage
+    rtstruct_phase = (8 * ct_voxels + dose_storage
+                      + threads * (2 * ct_voxels + 80 * dose_voxels))
+    return fixed_allowance + max(nifti_phase, rtstruct_phase)
+
+
+def _log_dvh_memory_estimate(course_dir, ct_dir, dose, worker_cap):
+    if ct_dir is None:
+        return
+    try:
+        files = [path for path in ct_dir.rglob("*") if path.is_file()]
+        for path in files:
+            header = _read_header(path)
+            if getattr(header, "Modality", None) == "CT":
+                break
+        else:
+            raise ValueError("no CT image header")
+        ct_size = (int(header.Columns), int(header.Rows), len(files))
+        dose_size = (int(dose.Columns), int(dose.Rows), int(getattr(dose, "NumberOfFrames", 1)))
+        estimate = estimate_dvh_peak_bytes(ct_size, dose_size, worker_cap)
+    except (AttributeError, OSError, TypeError, ValueError) as exc:
+        logger.info("DVH peak memory estimate unavailable for %s (%s)", course_dir.name, exc)
+        return
+
+    logger.info(
+        "Estimated DVH peak for %s is %d bytes (CT %s, dose %s, ROI threads %d)",
+        course_dir.name, estimate, ct_size, dose_size, worker_cap,
+    )
+
+
 def _compute_dvh_for_course(
     course_dir: Path,
     custom_structures_config: Optional[Union[str, Path]] = None,
@@ -3719,6 +3776,9 @@ def _compute_dvh_for_course(
             return None
 
     require_physical_gy_dose(rtdose)
+    worker_cap = max(1, parallel_workers or ((os.cpu_count() or 2) - 1))
+    _log_dvh_memory_estimate(course_dir, planning_ct_dir, rtdose, worker_cap)
+
     from .dvh_rotation import (prepare_rotated_dose, DoseOrientationError,
                                DoseGridCoordinates, PatientDoseGrid,
                                add_brachy_metrics, MAX_ROTATION_DEGREES)
@@ -4075,11 +4135,6 @@ def _compute_dvh_for_course(
 
         reused_rois.clear()
         reused_rois.update(roi_resume(tasks, progress))
-        if parallel_workers:
-            worker_cap = max(1, parallel_workers)
-        else:
-            cpu_total = os.cpu_count() or 2
-            worker_cap = max(1, cpu_total - 1)
         task_results = run_tasks_with_adaptive_workers(
             f"DVH ({rs_source.source_label})",
             tasks,
