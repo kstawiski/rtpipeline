@@ -3594,11 +3594,11 @@ def estimate_dvh_peak_bytes(
     max_dose_gy: float = 0.0,
     measured_rois: int = 0,
 ) -> int:
-    """Budget course RSS from (columns, rows, frames), workers and curve sizes.
+    """Estimate course RSS from (columns, rows, frames), workers and curve sizes.
 
-    Includes a full-grid custom margin, concurrent RTSTRUCT dose alignment,
-    and the curves retained across measurement phases. Supply the maximum
-    physical dose and an upper count of measured ROI rows to budget curves.
+    The dose alignment estimate assumes contours lie on CT planes.
+    Includes a full-grid custom margin and curves retained across measurement
+    phases. Supply the maximum physical dose and a count of candidate ROI rows.
     """
     ct_x, ct_y, ct_z = map(index, ct_grid_size)
     dose_x, dose_y, dose_z = map(index, dose_grid_size)
@@ -3616,7 +3616,7 @@ def estimate_dvh_peak_bytes(
     # SciPy's 3-D feature indices and float distances can coexist at 48
     # bytes/voxel. Add the CT image, sampled float64 dose and mask workspace.
     nifti_phase = 80 * ct_voxels + dose_storage
-    # The aligned float64 dose uses CT contour planes, even for a shallow dose.
+    # Estimate float64 dose alignment assuming contours lie on CT planes.
     aligned_dose = 8 * ct_z * dose_y * dose_x
     rtstruct_phase = (8 * ct_voxels + dose_storage
                       + threads * (2 * ct_voxels + 80 * dose_voxels + aligned_dose))
@@ -3639,12 +3639,15 @@ def _dvh_candidate_roi_count(course_dir, rs_manual, rs_auto, custom_config):
     automatic = count_rtstruct(rs_auto if rs_auto is not None else source_auto)
     merged = count_rtstruct(output_path(course_dir, "RS_custom.dcm"))
     definitions = len(_expected_custom_structure_names(custom_config))
+    model_root = course_dir / "Segmentation_CustomModels"
+    model_masks = sum(path.is_file() for path in model_root.glob("*/*.nii.gz"))
     if custom_config:
         # The governed builder uses the uncropped automatic source, and
         # can publish model masks even when there is no model RTSTRUCT.
         uncropped = automatic if rs_auto is None or rs_auto == source_auto else count_rtstruct(source_auto)
-        model_masks = sum(1 for _ in (course_dir / "Segmentation_CustomModels").glob("*/*.nii.gz"))
         merged = max(merged, manual + uncropped + model_masks + definitions)
+    else:
+        merged += model_masks
     models = sum(count_rtstruct(path / "rtstruct.dcm")
                  for _, path in list_custom_model_outputs(course_dir))
     seg_root = course_dir / "Segmentation_TotalSegmentator"
@@ -3656,6 +3659,7 @@ def _log_dvh_memory_estimate(
     course_dir, ct_dir, dose, worker_cap, *, rs_manual=None, rs_auto=None, custom_config=None,
 ):
     if ct_dir is None:
+        logger.info("DVH peak memory estimate unavailable for %s (no planning CT directory)", course_dir.name)
         return
     try:
         columns = rows = ct_frames = 0
@@ -3687,7 +3691,7 @@ def _log_dvh_memory_estimate(
 
     logger.info(
         "Estimated DVH peak for %s is %d bytes (CT %s, dose %s, ROI threads %d, "
-        "up to %d ROI rows at %.6g Gy maximum dose)",
+        "up to %d ROI rows at %.6g Gy maximum dose, assumes contours lie on CT planes)",
         course_dir.name, estimate, ct_size, dose_size, worker_cap, roi_count, max_dose_gy,
     )
 
