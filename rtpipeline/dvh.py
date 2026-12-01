@@ -63,6 +63,7 @@ DVH_MEASUREMENT_CODE_SOURCES = (
     "custom_structures_rtstruct.py",
     "dvh.py",
     "dvh_nifti_masks.py",
+    "dvh_rtstruct_crop.py",
     "dvh_support.py",
     "dvh_rotation.py",
     "planning_dose_selection.py",
@@ -1201,7 +1202,7 @@ from .course_contract import (
     require_physical_gy_dose,
 )
 
-from .utils import sanitize_rtstruct, mask_is_cropped, run_tasks_with_adaptive_workers, dose_on_contour_planes
+from .utils import sanitize_rtstruct, run_tasks_with_adaptive_workers, dose_on_contour_planes
 from .custom_models import list_custom_model_outputs
 
 # Compatibility shim for dicompyler-core with pydicom>=3
@@ -3823,23 +3824,29 @@ def _compute_dvh_for_course(
     except Exception:
         RTStructBuilder = None  # type: ignore
 
-    builder_cache: Dict[Path, Optional["RTStructBuilder"]] = {}  # type: ignore[name-defined]
+    builder_cache = {}
+    crop_series = None
 
-    def _get_builder(rs_path: Path) -> Optional["RTStructBuilder"]:  # type: ignore[name-defined]
-        if RTStructBuilder is None:
+    def _get_builder(rs_path: Path):
+        nonlocal crop_series
+        if RTStructBuilder is None or planning_ct_dir is None:
             return None
         if rs_path in builder_cache:
             return builder_cache[rs_path]
-        if planning_ct_dir is None:
-            builder_cache[rs_path] = None
-            return None
         try:
-            builder = RTStructBuilder.create_from(
-                dicom_series_path=str(planning_ct_dir),
-                rt_struct_path=str(rs_path),
+            from .dvh_rtstruct_crop import (
+                create_crop_builder, load_crop_series, supports_geometry_only_builder,
             )
+
+            if supports_geometry_only_builder():
+                if crop_series is None:
+                    crop_series = load_crop_series(planning_ct_dir)
+                builder = create_crop_builder(crop_series, rs_path)
+            else:
+                builder = RTStructBuilder.create_from(
+                    dicom_series_path=str(planning_ct_dir), rt_struct_path=str(rs_path))
         except Exception as exc:
-            logger.debug("RTStructBuilder create_from failed for %s: %s", rs_path, exc)
+            logger.debug("RTSTRUCT crop geometry could not be prepared for %s: %s", rs_path, exc)
             builder = None
         builder_cache[rs_path] = builder
         return builder
@@ -4032,9 +4039,8 @@ def _compute_dvh_for_course(
         cropped = False
         if builder_obj is not None:
             try:
-                from .rtstruct_geometry import rtstruct_roi_mask
-                mask = rtstruct_roi_mask(builder_obj, roi_name, roi_number=roi_number)
-                cropped = mask_is_cropped(mask)
+                from .dvh_rtstruct_crop import roi_is_cropped
+                cropped = roi_is_cropped(builder_obj, roi_name, roi_number)
             except Exception:
                 cropped = False
         display_name = roi_name

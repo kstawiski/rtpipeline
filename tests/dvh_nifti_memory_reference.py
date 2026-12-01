@@ -18,9 +18,9 @@ from rtpipeline.dvh import (
     annotate_dvh_metrics,
     load_course_contract,
     mask_grid_coverage,
-    mask_is_cropped,
     publish_derived_mask,
 )
+from rtpipeline.utils import mask_is_cropped
 
 logger = logging.getLogger("rtpipeline.dvh")
 

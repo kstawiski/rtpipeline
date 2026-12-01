@@ -38,9 +38,9 @@ def write_mask(path, mask, ct):
 
 
 def make_course(root, shape, *, spacing=(1.25, 1.5, 2.0), dose_shape=(9, 24, 25),
-                dose_spacing=(1.15, 1.4, 2.05), rotate_dose=False, dose_factor=1):
+                dose_spacing=(1.15, 1.4, 2.05), rotate_dose=False, dose_factor=1, manual_x=(4., 14.)):
     depth, rows, columns = shape
-    course = fx.build_course(root, delivered=False, rois=[("skip", "ORGAN", (4., 14.))])
+    course = fx.build_course(root, delivered=False, rois=[("skip", "ORGAN", manual_x)])
     ct_dir = course / "DICOM/CT"
     (ct_dir / "ct_000.dcm").unlink()
     series_uid = write_ct(ct_dir, rows=rows, columns=columns, slices=depth, spacing=spacing)
@@ -98,7 +98,7 @@ def make_course(root, shape, *, spacing=(1.25, 1.5, 2.0), dose_shape=(9, 24, 25)
 
 def equality_course(root, *, rotate_dose=False):
     shape = (13, 26, 29)
-    course, ct, dose_path, dose = make_course(root, shape, rotate_dose=rotate_dose)
+    course, ct, dose_path, dose = make_course(root, shape, rotate_dose=rotate_dose, manual_x=(0., 14.))
     seg = course / "Segmentation_TotalSegmentator"
     for axis, n in enumerate(shape):
         for side in (0, 1):
@@ -216,6 +216,8 @@ def test_stage_outputs_and_cache_payloads_match_7b1f4c0(tmp_path, monkeypatch):
         artifacts = {name: (stage / name).read_bytes() for name in names}
         rows = pd.read_parquet(stage / "dvh_metrics.parquet")
         assert (rows["Segmentation_Source"] == "NIfTI_Direct").sum() == 16
+        manual = rows[rows["Segmentation_Source"] == "Manual"]
+        assert manual["structure_cropped"].tolist() == [True]
         payloads = {json.loads(path.with_name("commit.json").read_bytes())["item_key"]: path.read_bytes()
                     for path in cache.root.glob("*/payload.json")}
         assert len(payloads) > 17
