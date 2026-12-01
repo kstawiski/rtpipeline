@@ -5,7 +5,8 @@
 ## 3.0.10 — 2026-12-01
 
 This is the first published release since 3.0.6. It includes the changes of 3.0.7,
-3.0.8 and 3.0.9, listed below. Measured values are the same as in 3.0.9. DVH
+3.0.8 and 3.0.9, which have their own sections in the
+[release notes](release_notes.md). Measured values are the same as in 3.0.9. DVH
 outputs, `RS_custom.dcm` and robustness results are bound to the code that produces
 them, and that code changed, so the workflow recomputes them after an upgrade.
 
@@ -16,9 +17,9 @@ them, and that code changed, so the workflow recomputes them after an upgrade.
   them; with about 120 masks on a 512 × 512 × 300 CT the masks alone took about
   9 GiB, and one study host ran out of memory. Custom structures are now built from
   compact copies of only the source structures their configuration names. On a
-  synthetic course of that size the stage peaks at about 5 GiB. Mask memory no longer
-  grows with the number of structures; the DVH curves still take about 2 to 5 MiB per
-  structure at clinical doses. DVH rows, their order and every value, the DVH curves,
+  synthetic course of that size with one ROI worker the stage peaks at about 2 GiB.
+  Mask memory no longer grows with the number of structures; the DVH curves still
+  take about 2 to 5 MiB per structure at clinical doses. DVH rows, their order and every value, the DVH curves,
   the derived masks and `RS_custom.dcm` are byte-identical to 3.0.9.
 - The governed `RS_custom.dcm` builder no longer keeps a full-size mask of every
   structure: it keeps only the source structures the configuration names and builds
@@ -69,7 +70,7 @@ below.
   returns values a few units in the last place away from the nominal dose: a uniform
   20 Gy field sampled between grid points gives 19.999999999999996 Gy, and 3.0.5 and
   3.0.6 left such samples out of V20Gy. The tolerance is far above that rounding
-  error and below the dose resolution a DICOM dose grid can store. An ROI with no
+  error and below the dose step of clinical RTDOSE grids. An ROI with no
   sample or bin edge within 1e-9 Gy below a threshold is measured exactly as in
   3.0.6.
 
