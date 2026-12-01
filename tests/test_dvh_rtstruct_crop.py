@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+from functools import wraps
 from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pydicom
 from pydicom.dataset import Dataset
 from pydicom.uid import generate_uid
 import pytest
-from rt_utils import RTStruct, image_helper
+from rt_utils import RTStruct, RTStructBuilder, image_helper
 
-from rtpipeline import dvh_rtstruct_crop as crop
+from rtpipeline import dvh, dvh_rtstruct_crop as crop, rtstruct_geometry
 from rtpipeline.rtstruct_geometry import ROIIdentityError, rtstruct_roi_mask
 from rtpipeline.utils import mask_is_cropped
 from robustness_prep_fixture import write_ct
+from test_dvh_nifti_memory import make_course
 
 
 def _series(adapter):
@@ -68,6 +71,44 @@ def _box(x1, y1, x2, y2):
     return [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
 
 
+def _guard_plane_workspaces(monkeypatch):
+    def no_volume(*args, **kwargs):
+        pytest.fail("the cropped flag allocated a full series mask")
+
+    def only_one_slice(slices, *args, **kwargs):
+        if len(slices) != 1 and kwargs.get("retain", True):
+            no_volume()
+        return adapter_fill(slices, *args, **kwargs)
+
+    adapter_fill = rtstruct_geometry.rtstruct_contours_to_mask
+    monkeypatch.setattr(image_helper, "create_empty_series_mask", no_volume)
+    monkeypatch.setattr(crop, "rtstruct_contours_to_mask", only_one_slice)
+    monkeypatch.setattr(rtstruct_geometry, "rtstruct_contours_to_mask", only_one_slice)
+
+
+@pytest.mark.parametrize("rows", [24, 22], ids=["rt-utils", "geometry-adapter"])
+def test_dvh_stage_checks_rtstruct_borders_without_full_series(tmp_path, monkeypatch, rows):
+    shape = (7, rows, 24)
+    course, _, _, _ = make_course(
+        tmp_path, shape, spacing=(1., 1., 2.), dose_shape=shape, dose_spacing=(1., 1., 2.),
+        manual_x=(0., 14.),
+    )
+
+    @wraps(RTStructBuilder.create_from)
+    def no_full_builder(*args, **kwargs):
+        pytest.fail("the DVH stage used the full-series RTSTRUCT builder")
+
+    monkeypatch.setattr(RTStructBuilder, "create_from", staticmethod(no_full_builder))
+    assert crop.supports_geometry_only_builder()
+    _guard_plane_workspaces(monkeypatch)
+    workbook = dvh.dvh_for_course(course, parallel_workers=1)
+    assert workbook is not None
+    frame = pd.read_parquet(workbook.with_suffix(".parquet"))
+    manual = frame[frame["Segmentation_Source"] == "Manual"]
+    assert manual["ROI_OriginalName"].tolist() == ["skip"]
+    assert manual["structure_cropped"].tolist() == [True]
+
+
 @pytest.mark.parametrize("adapter", [False, True], ids=["rt-utils", "geometry-adapter"])
 @pytest.mark.parametrize("position", [
     "x-start", "x-end", "y-start", "y-end", "z-start", "z-end",
@@ -96,16 +137,7 @@ def test_rtstruct_crop_matches_full_volume_and_uses_slice_workspaces(adapter, po
     expected = mask_is_cropped(rtstruct_roi_mask(builder, name, roi_number=17))
     assert expected == (position in {"x-start", "x-end", "y-start", "y-end", "z-start", "z-end"})
 
-    def no_volume(*args, **kwargs):
-        pytest.fail("the cropped flag allocated a full series mask")
-
-    def only_one_slice(slices, *args, **kwargs):
-        assert len(slices) == 1
-        return adapter_fill(slices, *args, **kwargs)
-
-    adapter_fill = crop.rtstruct_contours_to_mask
-    monkeypatch.setattr(image_helper, "create_empty_series_mask", no_volume)
-    monkeypatch.setattr(crop, "rtstruct_contours_to_mask", only_one_slice)
+    _guard_plane_workspaces(monkeypatch)
     assert crop.roi_is_cropped(builder, name, 17) == expected
 
 
