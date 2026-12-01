@@ -11,6 +11,7 @@ import numpy as np
 import pydicom
 import pytest
 import yaml
+from rt_utils import image_helper
 
 from rtpipeline import custom_structures_rtstruct as custom, rtstruct_geometry
 import dvh_plan_target_fixtures as fx
@@ -144,6 +145,7 @@ def test_rs_custom_publication_matches_27f4ad1(custom_course, base_auto, monkeyp
     assert metadata["unread_source_rois"]["off_grid_unused"]["code"] == "ROI_RASTERISED_EMPTY"
 
 
+@pytest.mark.parametrize("custom_course", [48, 50], indirect=True, ids=["native", "adapter"])
 @pytest.mark.parametrize("base_auto", [False, True], ids=["manual-base", "auto-base"])
 def test_rs_custom_full_grid_rasterizes_only_configured_sources(custom_course, base_auto, monkeypatch):
     course, manual, auto, config = custom_course
@@ -161,6 +163,24 @@ def test_rs_custom_full_grid_rasterizes_only_configured_sources(custom_course, b
             full_grid_sources.append(name)
         return original(builder, name, **kwargs)
 
+    check_unselected = custom._check_unselected_roi
+    adapter_fill = rtstruct_geometry.rtstruct_contours_to_mask
+
+    def forbid_full_series(*args, **kwargs):
+        pytest.fail("unselected ROI used the full-series rasterizer")
+
+    def count_adapter_workspaces(series, *args, **kwargs):
+        if len(series) > 1 and kwargs.get("retain", True):
+            forbid_full_series()
+        return adapter_fill(series, *args, **kwargs)
+
+    def check_with_raster_guards(builder, number, *, export):
+        with monkeypatch.context() as patch:
+            patch.setattr(image_helper, "create_empty_series_mask", forbid_full_series)
+            patch.setattr(rtstruct_geometry, "rtstruct_contours_to_mask", count_adapter_workspaces)
+            return check_unselected(builder, number, export=export)
+
+    monkeypatch.setattr(custom, "_check_unselected_roi", check_with_raster_guards)
     monkeypatch.setattr(rtstruct_geometry, "rtstruct_roi_mask", rasterize)
     _build(custom, course, manual, auto, config)
     expected = ["total_A", "B", "edge", "skip", "empty", "off_grid"] if base_auto else [
