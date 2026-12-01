@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import logging
-from math import prod
+from math import ceil, isfinite, prod
 from operator import index
 import os
 from pathlib import Path
@@ -3580,24 +3580,34 @@ def _nominal_dvh_prescription(contract):
     return aggregate_course_prescription_values(nominal_totals, sum_all=sum_all)
 
 
+# Fresh curves measured about 269 RSS bytes/bin/ROI at 83 Gy. Retaining
+# prior rows, parsed cache entries and decoded rows measured about 1,029.
+# Allow for these durable-resume representations and export.
+_DVH_CURVE_BYTES_PER_BIN_ROI = 1152
+
+
 def estimate_dvh_peak_bytes(
     ct_grid_size: tuple[int, int, int],
     dose_grid_size: tuple[int, int, int],
     dvh_threads: int,
+    *,
+    max_dose_gy: float = 0.0,
+    measured_rois: int = 0,
 ) -> int:
-    """Estimate peak course RSS from (columns, rows, slices) and ROI workers.
+    """Budget course RSS from (columns, rows, frames), workers and curve sizes.
 
-    Allow for a full-grid custom margin and a separate RTSTRUCT measurement
-    phase with concurrent dose alignment. The fixed allowance covers the
-    runtime, contour metadata and row/curve export at the calibrated workload.
-    Very large contour inventories, dose ranges or RTSTRUCT custom builds can
-    exceed a budget based on grid dimensions alone.
+    Includes a full-grid custom margin, concurrent RTSTRUCT dose alignment,
+    and the curves retained across measurement phases. Supply the maximum
+    physical dose and an upper count of measured ROI rows to budget curves.
     """
     ct_x, ct_y, ct_z = map(index, ct_grid_size)
     dose_x, dose_y, dose_z = map(index, dose_grid_size)
     threads = index(dvh_threads)
     if min(ct_x, ct_y, ct_z, dose_x, dose_y, dose_z, threads) < 1:
         raise ValueError("DVH grid dimensions and thread count must be positive integers")
+    roi_count = index(measured_rois)
+    if roi_count < 0 or not isfinite(max_dose_gy) or max_dose_gy < 0:
+        raise ValueError("DVH ROI count and maximum dose must be nonnegative and finite")
 
     ct_voxels = prod((ct_x, ct_y, ct_z))
     dose_voxels = prod((dose_x, dose_y, dose_z))
@@ -3606,32 +3616,79 @@ def estimate_dvh_peak_bytes(
     # SciPy's 3-D feature indices and float distances can coexist at 48
     # bytes/voxel. Add the CT image, sampled float64 dose and mask workspace.
     nifti_phase = 80 * ct_voxels + dose_storage
+    # The aligned float64 dose uses CT contour planes, even for a shallow dose.
+    aligned_dose = 8 * ct_z * dose_y * dose_x
     rtstruct_phase = (8 * ct_voxels + dose_storage
-                      + threads * (2 * ct_voxels + 80 * dose_voxels))
-    return fixed_allowance + max(nifti_phase, rtstruct_phase)
+                      + threads * (2 * ct_voxels + 80 * dose_voxels + aligned_dose))
+    bins = max(ceil(max_dose_gy / 0.01) + 1, 2)
+    curves = _DVH_CURVE_BYTES_PER_BIN_ROI * bins * roi_count
+    return fixed_allowance + max(nifti_phase, rtstruct_phase) + curves
 
 
-def _log_dvh_memory_estimate(course_dir, ct_dir, dose, worker_cap):
+def _dvh_candidate_roi_count(course_dir, rs_manual, rs_auto, custom_config):
+    """Count possible rows before publication, including separate source copies."""
+    def count_rtstruct(path):
+        if path is None or not path.is_file():
+            return 0
+        ds = pydicom.dcmread(path, stop_before_pixels=True, force=True,
+                             specific_tags=["StructureSetROISequence"])
+        return len(getattr(ds, "StructureSetROISequence", []) or [])
+
+    manual = count_rtstruct(rs_manual)
+    source_auto = course_dir / "RS_auto.dcm"
+    automatic = count_rtstruct(rs_auto if rs_auto is not None else source_auto)
+    merged = count_rtstruct(output_path(course_dir, "RS_custom.dcm"))
+    definitions = len(_expected_custom_structure_names(custom_config))
+    if custom_config:
+        # The governed builder uses the uncropped automatic source, and
+        # can publish model masks even when there is no model RTSTRUCT.
+        uncropped = automatic if rs_auto is None or rs_auto == source_auto else count_rtstruct(source_auto)
+        model_masks = sum(1 for _ in (course_dir / "Segmentation_CustomModels").glob("*/*.nii.gz"))
+        merged = max(merged, manual + uncropped + model_masks + definitions)
+    models = sum(count_rtstruct(path / "rtstruct.dcm")
+                 for _, path in list_custom_model_outputs(course_dir))
+    seg_root = course_dir / "Segmentation_TotalSegmentator"
+    nifti = sum(1 for _ in _iter_totalseg_masks(seg_root)) + definitions if seg_root.exists() else 0
+    return manual + automatic + merged + models + nifti
+
+
+def _log_dvh_memory_estimate(
+    course_dir, ct_dir, dose, worker_cap, *, rs_manual=None, rs_auto=None, custom_config=None,
+):
     if ct_dir is None:
         return
     try:
-        files = [path for path in ct_dir.rglob("*") if path.is_file()]
-        for path in files:
+        columns = rows = ct_frames = 0
+        for path in ct_dir.rglob("*"):
+            if not path.is_file() or path.suffix == ".age":
+                continue
             header = _read_header(path)
             if getattr(header, "Modality", None) == "CT":
-                break
-        else:
+                columns = max(columns, int(header.Columns))
+                rows = max(rows, int(header.Rows))
+                ct_frames += int(getattr(header, "NumberOfFrames", None) or 1)
+        if not ct_frames:
             raise ValueError("no CT image header")
-        ct_size = (int(header.Columns), int(header.Rows), len(files))
-        dose_size = (int(dose.Columns), int(dose.Rows), int(getattr(dose, "NumberOfFrames", 1)))
-        estimate = estimate_dvh_peak_bytes(ct_size, dose_size, worker_cap)
-    except (AttributeError, OSError, TypeError, ValueError) as exc:
+        ct_size = (columns, rows, ct_frames)
+        dose_frames = getattr(dose, "NumberOfFrames", None)
+        if not dose_frames:
+            offsets = getattr(dose, "GridFrameOffsetVector", None)
+            dose_frames = len(offsets) if hasattr(offsets, "__len__") else 1
+        dose_size = (int(dose.Columns), int(dose.Rows), int(dose_frames) or 1)
+        roi_count = _dvh_candidate_roi_count(course_dir, rs_manual, rs_auto, custom_config)
+        max_dose_gy = (max(0.0, float(np.max(dose.pixel_array)) * float(dose.DoseGridScaling))
+                       if roi_count else 0.0)
+        estimate = estimate_dvh_peak_bytes(
+            ct_size, dose_size, worker_cap, max_dose_gy=max_dose_gy, measured_rois=roi_count,
+        )
+    except (AttributeError, OSError, OverflowError, RuntimeError, TypeError, ValueError) as exc:
         logger.info("DVH peak memory estimate unavailable for %s (%s)", course_dir.name, exc)
         return
 
     logger.info(
-        "Estimated DVH peak for %s is %d bytes (CT %s, dose %s, ROI threads %d)",
-        course_dir.name, estimate, ct_size, dose_size, worker_cap,
+        "Estimated DVH peak for %s is %d bytes (CT %s, dose %s, ROI threads %d, "
+        "up to %d ROI rows at %.6g Gy maximum dose)",
+        course_dir.name, estimate, ct_size, dose_size, worker_cap, roi_count, max_dose_gy,
     )
 
 
@@ -3778,7 +3835,10 @@ def _compute_dvh_for_course(
 
     require_physical_gy_dose(rtdose)
     worker_cap = max(1, parallel_workers or ((os.cpu_count() or 2) - 1))
-    _log_dvh_memory_estimate(course_dir, planning_ct_dir, rtdose, worker_cap)
+    _log_dvh_memory_estimate(
+        course_dir, planning_ct_dir, rtdose, worker_cap, rs_manual=rs_manual, rs_auto=rs_auto,
+        custom_config=custom_structures_config,
+    )
 
     from .dvh_rotation import (prepare_rotated_dose, DoseOrientationError,
                                DoseGridCoordinates, PatientDoseGrid,

@@ -280,9 +280,11 @@ def test_extreme_spacing_defers_to_full_grid_edt():
     np.testing.assert_array_equal(actual, np.moveaxis(expected, -1, 0))
 
 
-def test_nifti_peak_does_not_track_automatic_mask_count(tmp_path):
-    shape = (48, 96, 96)
-    course, ct, rd, dose = make_course(tmp_path, shape, dose_shape=(5, 7, 8))
+def test_nifti_peak_growth_is_bounded_by_covered_curves(tmp_path):
+    shape = (48, 192, 192)
+    course, ct, rd, dose = make_course(
+        tmp_path, shape, dose_shape=(25, 73, 73), dose_spacing=(4., 4., 4.), dose_factor=10,
+    )
     seg = course / "Segmentation_TotalSegmentator"
     mask = np.zeros(shape, dtype=bool)
     mask[16:19, 20:25, 25:29] = True
@@ -302,11 +304,19 @@ def test_nifti_peak_does_not_track_automatic_mask_count(tmp_path):
         finally:
             tracemalloc.stop()
         assert len(rows) == count
-        return allocated
+        assert all(row["dose_grid_coverage_status"] == "fully_covered" for row in rows)
+        bins = len(rows[0]["_curve_data"])
+        assert bins >= 1400
+        assert all(len(row["_curve_data"]) == bins for row in rows)
+        return allocated, bins
 
     peak(1)  # Warm lazy imports outside the compared measurements.
-    small, large = peak(10), peak(80)
-    # Returned rows add far less than 8 MiB. Retaining 70 additional bool masks
-    # adds 29.5 MiB on this grid, even with tiny regions and no DVH curves.
-    print(f"NumPy/Python allocation peaks for 10 and 80 masks: {small}, {large} bytes")
-    assert large - small < 8 * 1024**2, (small, large)
+    small, small_bins = peak(10)
+    large, large_bins = peak(80)
+    assert small_bins == large_bins
+    # The allowance includes the course budget for 70 additional curves
+    # and 8 MiB for other row data. The original loading loop retained
+    # another 118 MiB of CT masks in addition to those curves.
+    allowance = dvh._DVH_CURVE_BYTES_PER_BIN_ROI * large_bins * (80 - 10) + 8 * 1024**2
+    print(f"Allocation peaks: {small}, {large} bytes. Bins per ROI: {large_bins}. Allowance: {allowance}.")
+    assert large - small <= allowance, (small, large, allowance)
