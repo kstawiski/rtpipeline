@@ -858,6 +858,7 @@ def test_all_connected_release_helpers_use_digest_cache_and_preserve_contracts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from rtpipeline import (
+        artifact_progress,
         auto_rtstruct,
         clinical_prescription,
         config_dependencies,
@@ -865,6 +866,7 @@ def test_all_connected_release_helpers_use_digest_cache_and_preserve_contracts(
         federation,
         meta,
         nifti_provenance,
+        organize_publication,
         plan_disposition,
         planning_dose_selection,
         quality_control,
@@ -886,6 +888,8 @@ def test_all_connected_release_helpers_use_digest_cache_and_preserve_contracts(
     sha256_helpers = [
         ("utils.file_sha256", utils.file_sha256),
         ("stage_completion.file_sha256", stage_completion.file_sha256),
+        ("artifact_progress.file_sha256", artifact_progress.file_sha256),
+        ("organize_publication.file_sha256", organize_publication.file_sha256),
         ("dvh_support.sha256_file", dvh_support.sha256_file),
         ("segmentation._file_sha256", segmentation._file_sha256),
         ("rtsegmentator._sha256_file", rtsegmentator._sha256_file),

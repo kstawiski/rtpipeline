@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 from types import ModuleType, SimpleNamespace
+import tracemalloc
 
 import numpy as np
 import pydicom
@@ -166,3 +167,37 @@ def test_rs_custom_full_grid_rasterizes_only_configured_sources(custom_course, b
         "skip", "total_A", "B", "edge", "empty", "off_grid",
     ]
     assert full_grid_sources == expected
+
+
+def test_rs_custom_does_not_retain_full_grid_masks_for_unselected_rois(custom_course, monkeypatch):
+    course, manual, auto, config = custom_course
+    check_unselected = custom._check_unselected_roi
+    checks = 0
+    live_full_grids = []
+
+    def measure(builder, number, *, export):
+        nonlocal checks
+        result = check_unselected(builder, number, export=export)
+        checks += 1
+        if checks in (1, 100):
+            series = builder.series_data
+            bool_grid_bytes = int(series[0].Rows) * int(series[0].Columns) * len(series)
+            numpy_allocations = tracemalloc.take_snapshot().filter_traces(
+                [tracemalloc.DomainFilter(True, np.lib.tracemalloc_domain)],
+            )
+            live_full_grids.append(sum(
+                trace.size == bool_grid_bytes for trace in numpy_allocations.traces
+            ))
+        return result
+
+    monkeypatch.setattr(custom, "_check_unselected_roi", measure)
+    tracemalloc.start()
+    try:
+        _build(custom, course, manual, auto, config)
+    finally:
+        tracemalloc.stop()
+
+    assert checks >= 100
+    first, later = live_full_grids
+    # The current ROI may carry a full-size export mask back to the builder.
+    assert later <= first + 1, f"live full-grid buffers grew from {first} to {later}"
