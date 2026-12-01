@@ -8,6 +8,7 @@ import os
 import json
 from tempfile import SpooledTemporaryFile
 import tracemalloc
+from weakref import ref
 
 import numpy as np
 import pandas as pd
@@ -334,7 +335,7 @@ def test_extreme_spacing_defers_to_full_grid_edt():
     np.testing.assert_array_equal(actual, np.moveaxis(expected, -1, 0))
 
 
-def test_nifti_peak_growth_is_bounded_by_covered_curves(tmp_path):
+def test_nifti_peak_growth_is_bounded_by_covered_curves(tmp_path, monkeypatch):
     shape = (48, 192, 192)
     course, ct, rd, dose = make_course(
         tmp_path, shape, dose_shape=(25, 73, 73), dose_spacing=(4., 4., 4.), dose_factor=10,
@@ -345,12 +346,41 @@ def test_nifti_peak_growth_is_bounded_by_covered_curves(tmp_path):
     mask_path = seg / "roi_000.nii.gz"
     write_mask(mask_path, mask, ct)
 
+    images = []
+    live_counts = []
+    read_image = sitk.ReadImage
+    read_mask = dvh._read_nifti_mask
+    measure = dvh._compute_metrics_from_arrays
+
+    def track_mask_images(filename, *args, **kwargs):
+        image = read_image(filename, *args, **kwargs)
+        if isinstance(filename, str) and os.path.basename(filename).startswith("roi_"):
+            images.append(ref(image))
+        return image
+
+    def track_aligned_mask(path, ct_image):
+        image, digest = read_mask(path, ct_image)
+        if image is not None:
+            images.append(ref(image))
+        return image, digest
+
+    def track_at_measurement(*args, **kwargs):
+        live = {id(image) for weak in images if (image := weak()) is not None}
+        live_counts.append(len(live))
+        return measure(*args, **kwargs)
+
+    monkeypatch.setattr(sitk, "ReadImage", track_mask_images)
+    monkeypatch.setattr(dvh, "_read_nifti_mask", track_aligned_mask)
+    monkeypatch.setattr(dvh, "_compute_metrics_from_arrays", track_at_measurement)
+
     def peak(count):
         for i in range(1, count):
             path = seg / f"roi_{i:03}.nii.gz"
             if not path.exists():
                 path.hardlink_to(mask_path)
         gc.collect()
+        images.clear()
+        live_counts.clear()
         tracemalloc.start()
         try:
             rows = dvh._compute_nifti_based_dvh(course, None, dose, rd, None, set())
@@ -358,6 +388,9 @@ def test_nifti_peak_growth_is_bounded_by_covered_curves(tmp_path):
         finally:
             tracemalloc.stop()
         assert len(rows) == count
+        assert len(images) >= 2 * count and len(live_counts) == count
+        assert max(live_counts) <= 1, f"{max(live_counts)} decoded masks were live during measurement"
+        assert all(image() is None for image in images)
         assert all(row["dose_grid_coverage_status"] == "fully_covered" for row in rows)
         bins = len(rows[0]["_curve_data"])
         assert bins >= 1400
