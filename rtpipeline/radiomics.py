@@ -1829,6 +1829,14 @@ def _rtstruct_masks(
                 _record_or_raise(name, f"ROI physical grid cannot be represented exactly: {exc}",
                                  failure_kind="mask_geometry")
                 continue
+            if conversion is not None and not mask_bool.any():
+                _record_or_raise(
+                    name,
+                    f"Expected ROI {name!r} in {rs_path} produced an empty mask after equalization",
+                    failure_kind="degenerate_mask",
+                    structural_code="ROI_MASK_EMPTY_AFTER_EQUALIZATION",
+                )
+                continue
         out[str(name)] = mask_bool
     return out
 
@@ -2754,6 +2762,7 @@ def radiomics_for_course(
                     for name in custom_model_expected_rois[model_name]
                 },
                 series_uid=contracted_ct_uid,
+                **({"equalized_reference": (img, conversion)} if conversion is not None else {}),
             )
             for disposition in model_dispositions:
                 disposition["source"] = source

@@ -8,10 +8,11 @@ import pytest
 import SimpleITK as sitk
 from pydicom.dataset import Dataset
 from pydicom.sequence import Sequence
-from pydicom.uid import generate_uid
+from pydicom.uid import SpatialRegistrationStorage, generate_uid
 
 from rtpipeline import cli, dvh, dvh_rotation, organize, radiomics, segmentation, snakemake_delegate, workflow_delegate
 from rtpipeline.course_contract import load_course_contract
+from rtpipeline.organize_ledger import read_organize_ledger
 from rtpipeline.original_segmentation import require_current_original_mask
 from rtpipeline.radiomics_ct_contract import course_declares_no_planning_ct
 from rtpipeline.robustness_completion import read_robustness_completion_sentinel
@@ -19,9 +20,10 @@ from rtpipeline.rtstruct_geometry import contours_on_referenced_planes, rtstruct
 from rtpipeline.stage_completion import _validate_stage_specific_outcome, stage_definition
 from rtpipeline.stage_completion import write_stage_completion_sentinel
 from synthetic_ct_series import uniform_z_positions, write_ct_series
-from synthetic_rt_fixtures import make_struct
+from synthetic_rt_fixtures import _new_dataset, make_struct
 from test_ct_export_integration import clinical_roi
 from test_nifti_nonuniform_fallback import _config, dcm2niix  # noqa: F401
+from test_radiomics_fail_closed import _FakeExtractor
 from test_radiomics_not_applicable import (
     _dependency, _ledger_record, _no_stage_launch, _robustness_config,
     _run_robustness, _run_wrapper, _stage_workflow, campaign_ledger,
@@ -30,7 +32,7 @@ from test_radiomics_not_applicable import (
 IRREGULAR_Z = [0., 3., 6., 8.4, 11.4, 14.4, 17.4, 19.8, 22.8, 25.8, 28.8, 31.8]
 
 
-def _write_struct(path, ct_paths):
+def _write_struct(path, ct_paths, *, last_slice_only=False):
     headers = [pydicom.dcmread(item, stop_before_pixels=True) for item in ct_paths]
     first = headers[0]
     make_struct(path, generate_uid(), patient_id=first.PatientID,
@@ -47,17 +49,91 @@ def _write_struct(path, ct_paths):
     structure.ReferencedFrameOfReferenceSequence[0].RTReferencedStudySequence[0].RTReferencedSeriesSequence = Sequence([series])
     structure.save_as(path, enforce_file_format=True)
     clinical_roi(path, ct_paths, pattern=None)
+    if last_slice_only:
+        structure = pydicom.dcmread(path)
+        roi = structure.ROIContourSequence[0]
+        contour = roi.ContourSequence[0]
+        points = list(contour.ContourData)
+        points[2::3] = [float(headers[-1].ImagePositionPatient[2])] * contour.NumberOfContourPoints
+        contour.ContourData = points
+        contour.ContourImageSequence[0].ReferencedSOPInstanceUID = headers[-1].SOPInstanceUID
+        roi.ContourSequence = Sequence([contour])
+        structure.save_as(path, enforce_file_format=True)
 
 
-def _organize(tmp_path, dcm2niix, monkeypatch, paths):
+def _organize(tmp_path, dcm2niix, monkeypatch, paths, *, last_slice_only=False):
     config = _config(tmp_path, dcm2niix)
-    _write_struct(config.dicom_root / "struct.dcm", paths)
+    _write_struct(config.dicom_root / "struct.dcm", paths, last_slice_only=last_slice_only)
     config.max_workers_override = 1
     monkeypatch.setenv("RTPIPELINE_INDEX_PROCESSES", "1")
     monkeypatch.setenv("RTPIPELINE_MASK_PROCESSES", "1")
     courses = organize.organize_and_merge(config, metadata_snapshot={})
     assert len(courses) == 1
     return config, courses[0]
+
+
+def test_custom_model_radiomics_uses_equalized_planning_ct(
+    tmp_path, dcm2niix, monkeypatch, rasterizer_guard_stub,
+):
+    import pandas as pd
+
+    paths = write_ct_series(tmp_path / "dicom" / "CT", IRREGULAR_Z, signed=True)
+    config, course = _organize(tmp_path, dcm2niix, monkeypatch, paths)
+    model = course.dirs.root / "Segmentation_CustomModels" / "demo_model"
+    model.mkdir(parents=True)
+    rtstruct = model / "rtstruct.dcm"
+    _write_struct(rtstruct, paths)
+    structure = pydicom.dcmread(rtstruct)
+    structure.StructureSetROISequence[0].ROIName = "Bladder"
+    structure.save_as(rtstruct, enforce_file_format=True)
+    (model / "manifest.json").write_text(json.dumps({"expected_structures": ["Bladder"]}))
+    mask_path = next(course.dirs.segmentation_original.rglob("Asymmetric.nii.gz"))
+    voxels = np.count_nonzero(sitk.GetArrayFromImage(sitk.ReadImage(str(mask_path))))
+    assert voxels > 0
+    config.radiomics_min_voxels = voxels + 1
+    monkeypatch.setattr(radiomics, "_extractor", lambda *_: _FakeExtractor())
+
+    radiomics.radiomics_for_course(config, course.dirs.root)
+    table = pd.read_parquet(course.dirs.root / "radiomics_ct.parquet")
+    model_rows = table.loc[table["segmentation_source"] == "CustomModel:demo_model"]
+    assert set(model_rows["extraction_status"]) == {"below_minimum_voxels"}
+    assert set(model_rows["roi_original_name"]) == {"Bladder"}
+    assert set(model_rows["native_mask_voxel_count"]) == {voxels}
+
+
+def test_equalized_rtstruct_reader_rejects_mask_on_unmapped_last_slice(
+    tmp_path, dcm2niix, monkeypatch, rasterizer_guard_stub,
+):
+    z = [*uniform_z_positions(9, step=3.0), 26.4, 28.8, 31.8]
+    paths = write_ct_series(tmp_path / "dicom" / "CT", z, signed=True)
+    _, course = _organize(tmp_path, dcm2niix, monkeypatch, paths, last_slice_only=True)
+    contract = load_course_contract(course.dirs.root)
+    reference = sitk.ReadImage(str(contract.planning_ct_nifti))
+    conversion = contract.planning_ct["nifti_provenance"]["nifti_conversion"]
+    omission, = (course.dirs.metadata / "original_segmentation_omissions").glob("*.json")
+    skipped, = json.loads(omission.read_text())["skipped_structures"]
+    assert skipped["roi_name"] == "Asymmetric"
+    assert skipped["reason_code"] == "ROI_MASK_EMPTY_AFTER_EQUALIZATION"
+    assert not list(course.dirs.segmentation_original.rglob("*.nii.gz"))
+
+    failures = []
+    args = (contract.planning_ct_dir, contract.authoritative_rtstruct_path)
+    kwargs = {
+        "equalized_reference": (reference, conversion),
+        "scoped_reader": True,
+        "best_effort": True,
+        "failure_outcomes": failures,
+    }
+    masks = radiomics._rtstruct_masks(*args, **kwargs)
+    assert "Asymmetric" not in masks
+    failure, = failures
+    assert (failure["roi_name"], failure["failure_kind"], failure["structural_code"]) == (
+        "Asymmetric", "degenerate_mask", skipped["reason_code"],
+    )
+    with pytest.raises(radiomics.RadiomicsCourseExtractionError, match=skipped["reason_code"]):
+        radiomics._rtstruct_masks(
+            *args, **kwargs, requiredness_by_roi={"Asymmetric": radiomics.Requiredness.ANALYSIS_REQUIRED},
+        )
 
 
 @pytest.mark.parametrize("signed,method", [
@@ -212,6 +288,72 @@ def _aria_series(tmp_path, *, varying):
     return paths
 
 
+def test_constant_planning_ct_excluded_when_conversion_is_refused(tmp_path, dcm2niix, monkeypatch):
+    monkeypatch.setenv("RTPIPELINE_INDEX_PROCESSES", "1")
+    monkeypatch.setenv("RTPIPELINE_MASK_PROCESSES", "1")
+    # Both stacks exceed the signed staging range. Only the constant one
+    # should take the ordinary no-planning-CT path after conversion fails.
+    for varying in (True, False):
+        config = _config(tmp_path / ("varying" if varying else "constant"), dcm2niix)
+        config.max_workers_override = 1
+        pixels = {i: np.full((16, 20), 40000, dtype=np.uint16) for i in range(len(IRREGULAR_Z))}
+        if varying:
+            pixels[len(IRREGULAR_Z) - 1][-1, -1] = 40001
+        paths = write_ct_series(config.dicom_root / "CT", IRREGULAR_Z, signed=False, overrides=pixels)
+        _write_struct(config.dicom_root / "struct.dcm", paths)
+        courses = organize.organize_and_merge(config, metadata_snapshot={})
+        entry, = read_organize_ledger(config.output_root)["courses"]
+        if varying:
+            assert not courses
+            assert entry["status"] == "technical_quarantine"
+            assert entry["reason"].startswith("CourseContractError: ")
+            assert entry["reason"].endswith(
+                "planning CT contract has DICOM data but no NIfTI path (ct_hygiene_no_safe_exclusions)"
+            )
+            assert entry.get("planning_ct_exclusion") is None
+        else:
+            assert entry["status"] == "validated", entry["reason"]
+            course, = courses
+            assert course_declares_no_planning_ct(course.dirs.root)
+            exclusion = {
+                "reason_code": "PLANNING_IMAGE_WITHOUT_ANATOMY",
+                "constant_value": 39000.0,
+                "slice_count": len(paths),
+            }
+            assert entry["planning_ct_exclusion"] == exclusion
+            assert load_course_contract(course.dirs.root).planning_ct["exclusion"] == exclusion
+
+
+def test_constant_planning_ct_keeps_reg_linked_secondary_nifti(tmp_path, dcm2niix, monkeypatch):
+    paths = _aria_series(tmp_path, varying=False)
+    related = write_ct_series(tmp_path / "dicom" / "CT_REL", uniform_z_positions(4), signed=True)
+    planning_header = pydicom.dcmread(paths[0], stop_before_pixels=True)
+    related_header = pydicom.dcmread(related[0], stop_before_pixels=True)
+    reg = _new_dataset(SpatialRegistrationStorage, generate_uid(), patient_id=planning_header.PatientID)
+    reg.Modality = "REG"
+    reg.StudyInstanceUID = planning_header.StudyInstanceUID
+    reg.SeriesInstanceUID = generate_uid()
+    registration = Dataset()
+    registration.FrameOfReferenceUID = planning_header.FrameOfReferenceUID
+    reg.RegistrationSequence = Sequence([registration])
+    reference = Dataset()
+    reference.SeriesInstanceUID = related_header.SeriesInstanceUID
+    reg.ReferencedSeriesSequence = Sequence([reference])
+    reg.save_as(tmp_path / "dicom" / "reg.dcm", enforce_file_format=True)
+
+    _, course = _organize(tmp_path, dcm2niix, monkeypatch, paths)
+    assert course_declares_no_planning_ct(course.dirs.root)
+    assert not list(course.dirs.dicom_ct.iterdir())
+    assert len(list(course.dirs.dicom_related.rglob("*.dcm"))) == len(related) + 1
+    volume, = course.dirs.nifti.glob("*.nii.gz")
+    sidecar, = course.dirs.nifti.glob("*.metadata.json")
+    assert sidecar.name == volume.name.removesuffix(".nii.gz") + ".metadata.json"
+    assert json.loads(sidecar.read_text())["series_instance_uid"] == related_header.SeriesInstanceUID
+    image = sitk.GetArrayFromImage(sitk.ReadImage(str(volume)))
+    assert image.shape == (len(related), 16, 20)
+    assert np.ptp(image) > 0
+
+
 def test_constant_planning_ct_closes_existing_workflow_path(tmp_path, dcm2niix, monkeypatch):
     paths = _aria_series(tmp_path, varying=False)
     config, course = _organize(tmp_path, dcm2niix, monkeypatch, paths)
@@ -221,7 +363,8 @@ def test_constant_planning_ct_closes_existing_workflow_path(tmp_path, dcm2niix, 
     assert contract.planning_ct["exclusion"] == exclusion
     assert course_declares_no_planning_ct(course_dir)
     assert not list(course.dirs.dicom_ct.iterdir())
-    assert not list(course.dirs.nifti.iterdir())
+    assert not list(course.dirs.nifti.glob("*.nii*"))
+    assert not list(course.dirs.nifti.glob("*.metadata.json"))
     assert not list(course.dirs.segmentation_original.iterdir())
     assert all(path.is_file() for path in paths)
 

@@ -5602,7 +5602,7 @@ def _clear_course_ct_outputs(course_dirs, *, confirmed_constant=False) -> None:
     ).strip().lower() in ("1", "true", "yes")
     for d in (
         getattr(course_dirs, "dicom_ct", None),
-        getattr(course_dirs, "nifti", None),
+        None if confirmed_constant else getattr(course_dirs, "nifti", None),
         getattr(course_dirs, "segmentation_totalseg", None),
     ):
         if d is None:
@@ -5622,6 +5622,26 @@ def _clear_course_ct_outputs(course_dirs, *, confirmed_constant=False) -> None:
             raise OSError(f"Could not clear planning CT outputs for the constant reference: {p}")
 
 
+def _remove_planning_ct_niftis(course: CourseOutput) -> None:
+    """Remove publications owned by the planning series from the shared NIfTI directory."""
+    nifti_dir = course.dirs.nifti
+    if nifti_dir.is_symlink():
+        raise OSError(f"Could not clear planning CT outputs through a symlink: {nifti_dir}")
+    stems = set()
+    if course.primary_nifti is not None:
+        stems.add(_strip_nifti_base(course.primary_nifti))
+    for sidecar in nifti_dir.glob("*.metadata.json"):
+        try:
+            metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            continue
+        if isinstance(metadata, dict) and metadata.get("series_instance_uid") == course.planning_ct_series_uid:
+            stems.add(sidecar.name.removesuffix(".metadata.json"))
+    for stem in sorted(stems):
+        for suffix in (".nii", ".nii.gz", ".metadata.json"):
+            (nifti_dir / (stem + suffix)).unlink(missing_ok=True)
+
+
 def _exclude_constant_planning_ct(course: CourseOutput) -> None:
     """Check each acquired voxel on the selected stack before it can supply a mask."""
     from pydicom.pixels import apply_modality_lut, iter_pixels
@@ -5635,6 +5655,8 @@ def _exclude_constant_planning_ct(course: CourseOutput) -> None:
             if not path.is_file() or path.suffix == ".age":
                 continue
             dataset = pydicom.dcmread(path)
+            if str(dataset.SeriesInstanceUID) != course.planning_ct_series_uid:
+                return
             uid = str(dataset.SOPInstanceUID)
             if kept and uid not in kept:
                 continue
@@ -5662,6 +5684,7 @@ def _exclude_constant_planning_ct(course: CourseOutput) -> None:
     from .original_segmentation import original_export_entries, quarantine_original_export
 
     reason = "PLANNING_IMAGE_WITHOUT_ANATOMY"
+    _remove_planning_ct_niftis(course)
     _clear_course_ct_outputs(course.dirs, confirmed_constant=True)
     for entry in original_export_entries(course.dirs.segmentation_original):
         quarantine_original_export(entry, reason)
@@ -6191,7 +6214,7 @@ def organize_and_merge(
         if result is not None:
             item = course_progress[result.dirs.root].phase
             if item.load() is None:
-                if result.primary_nifti is not None and result.planning_ct_status != "ct_only":
+                if result.planning_ct_series_uid is not None and result.planning_ct_status != "ct_only":
                     _exclude_constant_planning_ct(result)
                 full = course_progress[result.dirs.root]
                 if inventory(map(Path, full.source_paths)) != full.source_manifest:
