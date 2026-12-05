@@ -1,8 +1,10 @@
 """Synthetic planning CT regressions for RTpipeline 3.0.11."""
 import copy
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+import pandas as pd
 import pydicom
 import pytest
 import SimpleITK as sitk
@@ -11,6 +13,7 @@ from pydicom.sequence import Sequence
 from pydicom.uid import SpatialRegistrationStorage, generate_uid
 
 from rtpipeline import cli, dvh, dvh_rotation, organize, radiomics, segmentation, snakemake_delegate, workflow_delegate
+from rtpipeline import radiomics_conda, radiomics_parallel
 from rtpipeline.course_contract import load_course_contract
 from rtpipeline.organize_ledger import read_organize_ledger
 from rtpipeline.original_segmentation import require_current_original_mask
@@ -30,6 +33,8 @@ from test_radiomics_not_applicable import (
 )
 
 IRREGULAR_Z = [0., 3., 6., 8.4, 11.4, 14.4, 17.4, 19.8, 22.8, 25.8, 28.8, 31.8]
+UNMAPPED_LAST_SLICE_Z = [*uniform_z_positions(9, step=3.0), 26.4, 28.8, 31.8]
+EMPTY_AFTER_EQUALIZATION = "ROI_MASK_EMPTY_AFTER_EQUALIZATION"
 
 
 def _write_struct(path, ct_paths, *, last_slice_only=False):
@@ -75,8 +80,6 @@ def _organize(tmp_path, dcm2niix, monkeypatch, paths, *, last_slice_only=False):
 def test_custom_model_radiomics_uses_equalized_planning_ct(
     tmp_path, dcm2niix, monkeypatch, rasterizer_guard_stub,
 ):
-    import pandas as pd
-
     paths = write_ct_series(tmp_path / "dicom" / "CT", IRREGULAR_Z, signed=True)
     config, course = _organize(tmp_path, dcm2niix, monkeypatch, paths)
     model = course.dirs.root / "Segmentation_CustomModels" / "demo_model"
@@ -101,12 +104,16 @@ def test_custom_model_radiomics_uses_equalized_planning_ct(
     assert set(model_rows["native_mask_voxel_count"]) == {voxels}
 
 
-def test_equalized_rtstruct_reader_rejects_mask_on_unmapped_last_slice(
-    tmp_path, dcm2niix, monkeypatch, rasterizer_guard_stub,
-):
-    z = [*uniform_z_positions(9, step=3.0), 26.4, 28.8, 31.8]
-    paths = write_ct_series(tmp_path / "dicom" / "CT", z, signed=True)
-    _, course = _organize(tmp_path, dcm2niix, monkeypatch, paths, last_slice_only=True)
+@pytest.fixture
+def unmapped_last_slice_course(tmp_path, dcm2niix, monkeypatch, rasterizer_guard_stub):
+    paths = write_ct_series(tmp_path / "dicom" / "CT", UNMAPPED_LAST_SLICE_Z, signed=True)
+    config, course = _organize(tmp_path, dcm2niix, monkeypatch, paths, last_slice_only=True)
+    monkeypatch.setattr(radiomics, "_extractor", lambda *_: _FakeExtractor())
+    return config, course, paths
+
+
+def test_equalized_rtstruct_reader_rejects_mask_on_unmapped_last_slice(unmapped_last_slice_course):
+    _, course, _ = unmapped_last_slice_course
     contract = load_course_contract(course.dirs.root)
     reference = sitk.ReadImage(str(contract.planning_ct_nifti))
     conversion = contract.planning_ct["nifti_provenance"]["nifti_conversion"]
@@ -133,6 +140,103 @@ def test_equalized_rtstruct_reader_rejects_mask_on_unmapped_last_slice(
     with pytest.raises(radiomics.RadiomicsCourseExtractionError, match=skipped["reason_code"]):
         radiomics._rtstruct_masks(
             *args, **kwargs, requiredness_by_roi={"Asymmetric": radiomics.Requiredness.ANALYSIS_REQUIRED},
+        )
+
+
+def _set_roi_requiredness(config, required, name="Asymmetric", source="Manual"):
+    group = "required_rois" if required else "optional_rois"
+    config.radiomics_analysis_contract = {"CT": {group: [{"canonical_name": name, "source": source}]}}
+
+
+def _assert_equalization_ledger(course, name):
+    ledger = json.loads((course.dirs.metadata / "radiomics_ct_roi_ledger.json").read_text())
+    row, = (row for row in ledger["course_roi"] if row["roi_name"] == name)
+    assert (row["disposition"], row["reason_code"]) == ("excluded", EMPTY_AFTER_EQUALIZATION)
+
+
+def _assert_equalization_rows(course, name):
+    table = pd.read_parquet(course.dirs.root / "radiomics_ct.parquet")
+    rows = table.loc[table["roi_original_name"] == name]
+    assert set(rows["extraction_arm"]) == {"primary_resegmented", "sensitivity_raw"}
+    assert set(rows["extraction_failure_kind"]) == {"degenerate_mask"}
+    assert set(rows["roi_structural_code"]) == {EMPTY_AFTER_EQUALIZATION}
+    outcome = radiomics.outcome_from_output(course.dirs.root / "radiomics_ct.xlsx")
+    failure, = (row for row in outcome.roi_failures if row["roi_name"] == name)
+    assert failure["structural_code"] == EMPTY_AFTER_EQUALIZATION
+
+
+@pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
+def test_sequential_radiomics_equalization_reason(unmapped_last_slice_course, required):
+    config, course, _ = unmapped_last_slice_course
+    _set_roi_requiredness(config, required)
+    if required:
+        with pytest.raises(radiomics.RadiomicsCourseExtractionError, match=EMPTY_AFTER_EQUALIZATION):
+            radiomics.radiomics_for_course(config, course.dirs.root)
+    else:
+        outcome = radiomics.radiomics_for_course(config, course.dirs.root)
+        _assert_equalization_rows(course, "Asymmetric")
+        failure, = outcome.roi_failures
+        assert failure["structural_code"] == EMPTY_AFTER_EQUALIZATION
+    _assert_equalization_ledger(course, "Asymmetric")
+
+
+@pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
+def test_parallel_radiomics_equalization_reason(unmapped_last_slice_course, monkeypatch, required):
+    config, course, _ = unmapped_last_slice_course
+    _set_roi_requiredness(config, required)
+    # Use the real worker initializer and extraction function with a local executor.
+    monkeypatch.setattr(
+        radiomics_parallel, "ProcessPoolExecutor",
+        lambda *, mp_context, **kwargs: ThreadPoolExecutor(**kwargs),
+    )
+    monkeypatch.setattr(radiomics_parallel, "_WORKER_STATE", {})
+    monkeypatch.setattr(radiomics, "_extractor_large_roi", lambda *_: _FakeExtractor())
+    if required:
+        with pytest.raises(radiomics.RadiomicsCourseExtractionError, match=EMPTY_AFTER_EQUALIZATION):
+            radiomics_parallel.parallel_radiomics_for_course(config, course.dirs.root, max_workers=1)
+    else:
+        outcome = radiomics_parallel.parallel_radiomics_for_course(config, course.dirs.root, max_workers=1)
+        _assert_equalization_ledger(course, "Asymmetric")
+        _assert_equalization_rows(course, "Asymmetric")
+        failure, = outcome.roi_failures
+        assert failure["structural_code"] == EMPTY_AFTER_EQUALIZATION
+
+
+@pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
+def test_conda_radiomics_equalization_reason(unmapped_last_slice_course, monkeypatch, required):
+    config, course, _ = unmapped_last_slice_course
+    _set_roi_requiredness(config, required)
+    # Precomputed preparation failures should publish without extracting features.
+    monkeypatch.setattr(radiomics_conda, "check_radiomics_env", lambda **_: True)
+    if required:
+        with pytest.raises(radiomics.RadiomicsCourseExtractionError, match=EMPTY_AFTER_EQUALIZATION):
+            radiomics_conda.radiomics_for_course(course.dirs.root, config, max_workers=1)
+    else:
+        radiomics_conda.radiomics_for_course(course.dirs.root, config, max_workers=1)
+        _assert_equalization_ledger(course, "Asymmetric")
+        _assert_equalization_rows(course, "Asymmetric")
+
+
+@pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
+def test_sequential_rs_custom_equalization_reason(unmapped_last_slice_course, monkeypatch, required):
+    config, course, paths = unmapped_last_slice_course
+    rtstruct = course.dirs.root / "RS_custom.dcm"
+    _write_struct(rtstruct, paths, last_slice_only=True)
+    structure = pydicom.dcmread(rtstruct)
+    structure.StructureSetROISequence[0].ROIName = "Bladder"
+    structure.save_as(rtstruct, enforce_file_format=True)
+    monkeypatch.setattr(radiomics, "_is_rs_custom_stale", lambda *_: False)
+    _set_roi_requiredness(config, required, name="Bladder", source="Custom")
+    if required:
+        with pytest.raises(radiomics.RadiomicsCourseExtractionError, match=EMPTY_AFTER_EQUALIZATION):
+            radiomics.radiomics_for_course(config, course.dirs.root)
+    else:
+        outcome = radiomics.radiomics_for_course(config, course.dirs.root)
+        _assert_equalization_ledger(course, "Bladder")
+        _assert_equalization_rows(course, "Bladder")
+        failure, = (row for row in outcome.roi_failures if row["roi_name"] == "Bladder")
+        assert (failure["failure_kind"], failure["reason_code"]) == (
+            "degenerate_mask", EMPTY_AFTER_EQUALIZATION,
         )
 
 

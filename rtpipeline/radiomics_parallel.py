@@ -78,6 +78,7 @@ from .roi_requiredness import (
     DenominatorLedger,
     FAILED_RADIOMICS_FEATURE_COMPLETENESS,
     FAILED_RADIOMICS_RESOURCE_LIMIT,
+    ROI_MASK_EMPTY_AFTER_EQUALIZATION,
     Requiredness,
     assess_custom_applicability,
     dependency_state_from_observation,
@@ -626,6 +627,7 @@ def _record_roi_outcome(
         (record for record in record_list if record.get("extraction_status") == status),
         record_list[0] if record_list else {},
     )
+    structural_code = text_or(failure_record, "roi_structural_code")
     roi_failures.append(
         {
             "roi_name": task.roi_name,
@@ -633,6 +635,8 @@ def _record_roi_outcome(
             "status": text_or(failure_record, "extraction_status", "failed"),
             "failure_kind": text_or(failure_record, "extraction_failure_kind", "extraction_error"),
             "reason": text_or(failure_record, "extraction_status_detail", "unknown error"),
+            **({"structural_code": structural_code}
+               if structural_code == ROI_MASK_EMPTY_AFTER_EQUALIZATION else {}),
         }
     )
 
@@ -800,10 +804,23 @@ def _extract_one_with_geometry(task: _RoiTask) -> List[Dict[str, Any]]:
 
     import SimpleITK as sitk
     import numpy as np
+    conversion = _WORKER_STATE.get("conversion")
     mask_img = _mask_from_array_like(img, mask.astype(bool), series_data=getattr(builder, "series_data", None),
-                                     conversion=_WORKER_STATE.get("conversion"))
+                                     conversion=conversion)
     mask_bool = np.moveaxis(sitk.GetArrayFromImage(mask_img), 0, -1) > 0
     if not mask_bool.any():
+        if conversion is not None and mask.any():
+            detail = (
+                f"ROI {task.roi_name} from {task.source} produced an empty mask "
+                f"after equalization [{ROI_MASK_EMPTY_AFTER_EQUALIZATION}]"
+            )
+            if _task_is_required(task):
+                raise RadiomicsRegionExtractionError(detail, failure_kind="degenerate_mask")
+            return _status_records(
+                task, "failed", detail,
+                failure_kind="degenerate_mask",
+                metadata={"roi_structural_code": ROI_MASK_EMPTY_AFTER_EQUALIZATION},
+            )
         raise RadiomicsRegionExtractionError(
             f"ROI {task.roi_name} from {task.source} produced an empty required mask",
             failure_kind="degenerate_mask",

@@ -92,6 +92,7 @@ from .roi_requiredness import (
     FAILED_RADIOMICS_RESOURCE_LIMIT,
     REASON_CODES,
     Requiredness,
+    ROI_MASK_EMPTY_AFTER_EQUALIZATION,
     TAXONOMY_CODES,
     assess_custom_applicability,
     inspect_rtstruct,
@@ -1834,7 +1835,7 @@ def _rtstruct_masks(
                     name,
                     f"Expected ROI {name!r} in {rs_path} produced an empty mask after equalization",
                     failure_kind="degenerate_mask",
-                    structural_code="ROI_MASK_EMPTY_AFTER_EQUALIZATION",
+                    structural_code=ROI_MASK_EMPTY_AFTER_EQUALIZATION,
                 )
                 continue
         out[str(name)] = mask_bool
@@ -2056,6 +2057,8 @@ def radiomics_for_course(
                 reason = "ROI_MASK_BELOW_MIN_VOXELS"
             elif detail_code == RESAMPLED_BBOX_LIMIT_CODE:
                 reason = FAILED_RADIOMICS_RESOURCE_LIMIT
+            elif detail_code == ROI_MASK_EMPTY_AFTER_EQUALIZATION:
+                reason = detail_code
             else:
                 reason = "failed_radiomics_extraction"
             completeness_detail = next(
@@ -2706,11 +2709,42 @@ def radiomics_for_course(
                     image_mask = _mask_from_array_like(img, mask_bool, series_data=series_data, conversion=conversion)
                     mask_bool = np.moveaxis(sitk.GetArrayFromImage(image_mask), 0, -1).astype(bool)
                 if not mask_bool.any():
+                    emptied_by_equalization = conversion is not None and np.asarray(mask).any()
+                    reason_code = (
+                        ROI_MASK_EMPTY_AFTER_EQUALIZATION
+                        if emptied_by_equalization
+                        else "ROI_MASK_EMPTY_AFTER_RASTERIZATION"
+                    )
                     if required_custom:
                         raise RadiomicsCourseExtractionError(
-                            f"Expected custom ROI {roi_name!r} in {rs_custom} produced an empty required mask [ROI_MASK_EMPTY_AFTER_RASTERIZATION]"
+                            f"Expected custom ROI {roi_name!r} in {rs_custom} produced an empty required mask [{reason_code}]"
                         )
-                    roi_failures.append({"roi_name": roi_name, "source": "Custom", "status": "failed", "failure_kind": "degenerate_mask", "reason_code": "ROI_MASK_EMPTY_AFTER_RASTERIZATION", "reason": "mask is empty"})
+                    failure = {
+                        "roi_name": roi_name, "source": "Custom", "status": "failed",
+                        "failure_kind": "degenerate_mask", "reason_code": reason_code,
+                        "reason": "mask is empty",
+                    }
+                    if emptied_by_equalization:
+                        failure["structural_code"] = reason_code
+                        failure["reason"] = "mask is empty after equalization"
+                        failed_task = _make_task("Custom", rs_custom, roi_name, mask_bool, required=False)
+                        rows.extend(disposition_rows_for_arms(
+                            {**_common_metadata(failed_task), "roi_structural_code": reason_code},
+                            decision=failed_task.decision,
+                            disposition=failure["status"],
+                            detail=failure["reason"],
+                            failure_kind=failure["failure_kind"],
+                            run_identifier=run_identifier,
+                            code_revision=code_revision,
+                            native_voxel_count=0,
+                            required=failed_task.required,
+                            effective_hashes=failed_task.effective_parameter_hashes,
+                            configured_parameter_hashes=failed_task.configured_parameter_hashes,
+                        ))
+                        counts = source_counts.setdefault("Custom", {"attempted": 0, "extracted": 0, "failed": 0})
+                        counts["attempted"] += 1
+                        counts["failed"] += 1
+                    roi_failures.append(failure)
                     continue
                 tasks.append(
                     _make_task(

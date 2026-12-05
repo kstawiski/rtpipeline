@@ -458,6 +458,7 @@ def test_every_declared_taxonomy_code_is_registered():
             "ROI_CONTOUR_PARTIALLY_UNPARSEABLE",
             "ROI_CONTOUR_ORPHAN_REFERENCE",
             "ROI_MASK_EMPTY_AFTER_RASTERIZATION",
+            "ROI_MASK_EMPTY_AFTER_EQUALIZATION",
             "ROI_MASK_BELOW_MIN_VOXELS",
             "REQUIRED_ROI_NOT_DECLARED",
             "REQUIRED_ROI_AMBIGUOUS_MATCH",
@@ -470,3 +471,7 @@ def test_every_declared_taxonomy_code_is_registered():
             "CUSTOM_SOURCE_AMBIGUOUS_NAME",
         }
     )
+    for requiredness in Requiredness:
+        assert taxonomy_is_fatal("ROI_MASK_EMPTY_AFTER_EQUALIZATION", requiredness) == (
+            requiredness == Requiredness.ANALYSIS_REQUIRED
+        )
