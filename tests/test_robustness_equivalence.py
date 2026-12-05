@@ -227,7 +227,7 @@ def _normalize_frame(frame: pd.DataFrame, ids) -> pd.DataFrame:
 
 
 RECOMPUTED_SUMMARY_COLUMNS = [
-    "cov_pct", "cov_pct_q1", "cov_pct_q3", "icc", "icc_ci95_low", "icc_ci95_high",
+    "cov_pct", "cov_pct_q1", "cov_pct_q3", "icc_ci95_low", "icc_ci95_high",
     "robustness_label", "pass_seg_perturb",
 ]
 SUMMARY_KEYS = ["structure", "segmentation_source", "extraction_arm", "feature_name"]
@@ -238,7 +238,8 @@ def _with_recomputed_metrics(base_outputs: dict, workbook: str, sheet: str,
     """Apply current metric definitions to the archived producer's raw values.
 
     CoV depends on course table row order in its last bits. ICC confidence
-    limits now retain full precision and feed stability classification.
+    limits now retain full precision and feed stability classification. The ICC
+    estimate itself stays the base value, capped at 1.
     """
     from rtpipeline import radiomics_robustness as rr
 
@@ -259,6 +260,9 @@ def _with_recomputed_metrics(base_outputs: dict, workbook: str, sheet: str,
     merged = frame.drop(columns=metrics).merge(summary[SUMMARY_KEYS + metrics], on=SUMMARY_KEYS,
                                                how="left", validate="one_to_one")
     assert len(merged) == len(frame)
+    if "icc" in merged.columns:
+        # 3.0.12 caps a perfect-agreement roundoff overshoot at 1; every other ICC estimate equals the base.
+        merged["icc"] = merged["icc"].clip(upper=1.0)
     # Store the recomputed values exactly as the cohort workbook stores values.
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
