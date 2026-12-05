@@ -13,7 +13,7 @@ dependencies:
   - pydicom>=3.0.2,<4
   - simpleitk>=2.5.0
   - nibabel
-  - dcm2niix
+  - dcm2niix=1.0.20260416  # Same converter as the Dockerfile download; equalized grids depend on it
   - nnunet=1.7.*
   - batchgenerators
   - future

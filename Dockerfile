@@ -22,11 +22,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # NOTE: Pin dcm2niix version and verify checksum for supply-chain integrity
-RUN wget -q https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20230411/dcm2niix_lnx.zip \
-    && echo "cb59f0096bf9cd58d69e4a0d0ebae2b295be3d05a70021f99947b090898d9245  dcm2niix_lnx.zip" | sha256sum -c - \
+RUN wget -q https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20260416/dcm2niix_lnx.zip \
+    && echo "e88b40f6ebbcf9f47ebfdd7bb5f0127297cb7e8b06266a91a4642b5814031bd0  dcm2niix_lnx.zip" | sha256sum -c - \
     && unzip dcm2niix_lnx.zip -d /usr/local/bin/ \
     && chmod +x /usr/local/bin/dcm2niix \
-    && dcm2niix -v 2>&1 | grep -q "v1.0.20230411" \
+    && dcm2niix -v 2>&1 | grep -q "v1.0.20260416" \
     && rm dcm2niix_lnx.zip
 
 # Create app directory
