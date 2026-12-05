@@ -14,6 +14,7 @@ Usage: python -B -s robustness_prep_driver.py <package-root> <output-root> <conf
 
 Environment: ROBUSTNESS_DRIVER_WORKERS overrides each course's worker budget
 and ROBUSTNESS_DRIVER_PREP_START its preparation start method.
+ROBUSTNESS_DRIVER_SYMMETRIC_EROSION holds the inward contour operator fixed in historical comparisons.
 """
 from __future__ import annotations
 
@@ -41,6 +42,12 @@ from rtpipeline import radiomics_conda  # noqa: E402
 from rtpipeline import radiomics_parallel as rp  # noqa: E402
 from rtpipeline import radiomics_robustness as rr  # noqa: E402
 from rtpipeline.radiomics_ct_contract import CT_EXTRACTION_ARMS, PRIMARY_ARM  # noqa: E402
+
+if os.environ.get("ROBUSTNESS_DRIVER_SYMMETRIC_EROSION") == "1":
+    # Run at import time so spawned preparation workers use the same operator.
+    from robustness_performance_fixture import with_symmetric_erosion
+
+    rr.randomize_contour = with_symmetric_erosion(rr.randomize_contour)
 
 SHAPE = ("original_shape_VoxelVolume", "original_shape_Sphericity")
 TEXTURE = ("original_firstorder_Mean", "original_glcm_Contrast", "original_glcm_MCC")

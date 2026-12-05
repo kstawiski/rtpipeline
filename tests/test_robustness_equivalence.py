@@ -14,8 +14,9 @@ artifacts that embed them. Everything else must match exactly, including
 column order and Arrow types. Since 2026-09-24 course tables are written in
 ROBUSTNESS_TABLE_ROW_ORDER, so Parquet rows are compared in canonical order
 and the table byte size is masked; cohort CoV, which depends on that order
-in its last bits, is checked against the unchanged aggregation of the base
-revision's raw values in the new order.
+in its last bits, is recomputed from the base revision's raw values in the
+new order. ICC, its confidence limits and their stability classification
+are checked against the current aggregation of the same base raw values.
 
 The inputs cover the paths the fix touches without triggering it: healthy
 RS_custom and custom-model sources, an unselected unparseable Manual ROI
@@ -225,23 +226,23 @@ def _normalize_frame(frame: pd.DataFrame, ids) -> pd.DataFrame:
     return frame
 
 
-COV_COLUMNS = ["cov_pct", "cov_pct_q1", "cov_pct_q3"]
+RECOMPUTED_SUMMARY_COLUMNS = [
+    "cov_pct", "cov_pct_q1", "cov_pct_q3", "icc", "icc_ci95_low", "icc_ci95_high",
+    "robustness_label", "pass_seg_perturb",
+]
 SUMMARY_KEYS = ["structure", "segmentation_source", "extraction_arm", "feature_name"]
 
 
-def _with_cov_in_table_order(base_outputs: dict, workbook: str, sheet: str,
+def _with_recomputed_metrics(base_outputs: dict, workbook: str, sheet: str,
                              frame: pd.DataFrame, rob_config) -> pd.DataFrame:
-    """Base summary with CoV recomputed from base raw values in table row order.
+    """Apply current metric definitions to the archived producer's raw values.
 
-    2026-09-24: per-subject CoV is np.mean/np.std over a subject's rows in
-    table order, so writing course tables in ROBUSTNESS_TABLE_ROW_ORDER moves
-    CoV in the last bits. Aggregation code is unchanged, so the expected CoV is
-    the unchanged summary applied to the base revision's own raw values, each
-    course reordered by that row order. Every other value is the base value.
+    CoV depends on course table row order in its last bits. ICC confidence
+    limits now retain full precision and feed stability classification.
     """
     from rtpipeline import radiomics_robustness as rr
 
-    if not set(COV_COLUMNS) & set(frame.columns) or frame.empty:
+    if "cov_pct" not in frame.columns or frame.empty:
         return frame
     raw, _ = base_outputs[workbook.replace(".xlsx", "_raw_values.parquet")]
     ordered = pd.concat(
@@ -254,9 +255,9 @@ def _with_cov_in_table_order(base_outputs: dict, workbook: str, sheet: str,
         if sheet.endswith("per_source") or sheet == "per_source_summary" else None
     )
     summary = rr.summarize_feature_stability(ordered, rob_config, group_columns=group_columns)
-    cov = [column for column in COV_COLUMNS if column in frame.columns]
-    merged = frame.drop(columns=cov).merge(summary[SUMMARY_KEYS + cov], on=SUMMARY_KEYS,
-                                           how="left", validate="one_to_one")
+    metrics = [column for column in RECOMPUTED_SUMMARY_COLUMNS if column in frame.columns]
+    merged = frame.drop(columns=metrics).merge(summary[SUMMARY_KEYS + metrics], on=SUMMARY_KEYS,
+                                               how="left", validate="one_to_one")
     assert len(merged) == len(frame)
     # Store the recomputed values exactly as the cohort workbook stores values.
     buffer = io.BytesIO()
@@ -325,7 +326,7 @@ def _assert_equivalent(base: dict, current: dict, rob_config) -> None:
         ):
             assert list(observed) == list(expected), key
             for sheet, frame in expected.items():
-                frame = _with_cov_in_table_order(base["outputs"], key, sheet, frame, rob_config)
+                frame = _with_recomputed_metrics(base["outputs"], key, sheet, frame, rob_config)
                 observed_frame = observed[sheet]
                 pd.testing.assert_frame_equal(
                     _normalize_frame(observed_frame, current_ids),

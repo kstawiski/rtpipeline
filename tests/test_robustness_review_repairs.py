@@ -20,6 +20,7 @@ from test_robustness_consumer_integration import (
     _run_aggregate,
     _write_manifest,
 )
+from test_robustness_producer_equivalence import HISTORICAL_CERTIFICATE_RECEIVER
 from test_robustness_selection_unmatched import _ledger
 
 
@@ -410,18 +411,19 @@ def test_compatible_main_receipt_without_ct_binding_is_refused_without_rewrite(t
     payload = json.loads(before[str(paths[-1])])
     current = rr._current_robustness_code_identity()
     course_dir = c.course_dir("P1")
-    assert rr._compatible_main_measured_code(payload, current, course_dir=course_dir)
-    with pytest.raises(
-        ValueError, match="robustness planning CT source, series membership or bytes changed or are unbound"
-    ):
-        rr.admit_robustness_cohort_course(
-            course_dir,
-            patient_id="P1",
-            course_id="C1",
-            rob_config=rr.RobustnessConfig.from_dict(
-                yaml.safe_load(c.config_path.read_text())["radiomics_robustness"]
-            ),
-        )
+    assert rr._compatible_main_measured_code(payload, HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course_dir)
+    assert not rr._compatible_main_measured_code(payload, current, course_dir=course_dir)
+    rob_config = rr.RobustnessConfig.from_dict(
+        yaml.safe_load(c.config_path.read_text())["radiomics_robustness"]
+    )
+    with pytest.raises(ValueError, match="produced by different code"):
+        rr.admit_robustness_cohort_course(course_dir, patient_id="P1", course_id="C1", rob_config=rob_config)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(rr, "_current_robustness_code_identity", lambda: HISTORICAL_CERTIFICATE_RECEIVER)
+        with pytest.raises(
+            ValueError, match="robustness planning CT source, series membership or bytes changed or are unbound"
+        ):
+            rr.admit_robustness_cohort_course(course_dir, patient_id="P1", course_id="C1", rob_config=rob_config)
     assert {str(path): path.read_bytes() for path in paths} == before
     # Keep reproducible byte evidence in pytest's captured output.
     print(

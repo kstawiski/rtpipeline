@@ -167,7 +167,7 @@ def _gtv_over_bone():
     fewer than 64 voxels inside the primary [-1000, 400] HU window.
     """
     array = np.full((40, 40, 40), 40.0, np.float32)
-    array[:20] = 1000.0
+    array[:21] = 1000.0
     image = sitk.GetImageFromArray(array)
     mask_array = np.zeros((40, 40, 40), np.uint8)
     mask_array[10:28, 14:24, 14:24] = 1

@@ -26,7 +26,13 @@ from rtpipeline.nonuniform_ct_conversion import (
     NATIVE_EQUALIZED_METHOD,
 )
 from rtpipeline.radiomics_ct_contract import CT_EXTRACTION_ARMS
+from robustness_performance_fixture import with_symmetric_erosion
 from robustness_prep_fixture import cylinder, write_ct, write_rtstruct
+
+
+HISTORICAL_CERTIFICATE_RECEIVER = {
+    "sources_sha256": "ca8c51a3355936340468a5b5dd8b98fc81d560a68737c7c857186709e7f99efd",
+}
 
 
 @pytest.fixture(autouse=True)
@@ -46,7 +52,7 @@ def main_producer(tmp_path, monkeypatch):
         (directory / relative).write_bytes(legacy_show(
             '072b146', f'rtpipeline/{relative}', cwd=Path(__file__).resolve().parents[1],
         ))
-        if relative not in {"radiomics_robustness.py", "robustness_completion.py", "config.py", "custom_structures_rtstruct.py",
+        if relative not in {"robustness_completion.py", "config.py", "custom_structures_rtstruct.py",
                             "radiomics.py", "radiomics_parallel.py", "radiomics_conda.py", "radiomics_ct_contract.py",
                             "radiomics_robustness_outcomes.py"}:
             # Preserve byte checks on unchanged historical helpers. Phase B/C
@@ -264,7 +270,10 @@ def test_main_producer_equivalence(tmp_path, monkeypatch, main_producer, kind):
     main, completion = main_producer
     for name in ("load_course_contract", "_load_main_ct_identity_catalog", "extract_features_for_masks"):
         monkeypatch.setattr(main, name, getattr(rr, name))
-    before = _produce(main, completion, course, config)
+    # Compare the producers using one inward operator for the full NTCV grid.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(main, "randomize_contour", with_symmetric_erosion(main.randomize_contour))
+        before = _produce(main, completion, course, config)
     if kind == "nifti_ct":
         old_ledger = json.loads((course / "metadata/radiomics_robustness_identity.json").read_text())
         assert not (course / "radiomics_robustness_ct.parquet").exists()
@@ -361,11 +370,12 @@ def test_certificate_rederives_sources(tmp_path, monkeypatch, main_producer, bro
     main, completion = main_producer
     for name in ("load_course_contract", "_load_main_ct_identity_catalog", "extract_features_for_masks"):
         monkeypatch.setattr(main, name, getattr(rr, name))
-    _produce(main, completion, course, config)
+    _, payload, _, _ = _produce(main, completion, course, config)
     # A newly evaluated source is invisible to the old receipt's own list.
     write_rtstruct(course / "CT", course / "RS_custom.dcm", [("GTV", np.ones((31, 31, 13), bool))])
     if broken:
         (course / "RS_custom.dcm").write_bytes(b"malformed synthetic DICOM")
+    assert not rr._compatible_main_measured_code(payload, HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course)
     with pytest.raises((ValueError, rc.RobustnessCompletionError), match="different code|source evidence is stale"):
         rr.admit_robustness_cohort_course(course, patient_id="P1", course_id="C1", rob_config=rr.RobustnessConfig(enabled=True))
 
@@ -377,14 +387,14 @@ def test_certificate_refuses_equalized_planning_ct(tmp_path, monkeypatch, main_p
     for name in ("load_course_contract", "_load_main_ct_identity_catalog", "extract_features_for_masks"):
         monkeypatch.setattr(main, name, getattr(rr, name))
     _, payload, _, _ = _produce(main, completion, course, config)
-    current = rr._current_robustness_code_identity()
     contract.planning_ct_nifti = course / "ct.nii.gz"
-    assert rr._compatible_main_measured_code(payload, current, course_dir=course)
+    assert rr._compatible_main_measured_code(payload, HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course)
+    assert not rr._compatible_main_measured_code(payload, rr._current_robustness_code_identity(), course_dir=course)
 
     contract.planning_ct["nifti_provenance"] = {
         "nifti_conversion": {"method": method, "published_volume": EQUALIZED_VOLUME},
     }
-    assert not rr._compatible_main_measured_code(payload, current, course_dir=course)
+    assert not rr._compatible_main_measured_code(payload, HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course)
 
 
 def test_nifti_ct_main_receipt_requires_recompute(tmp_path, monkeypatch, main_producer):
@@ -559,10 +569,11 @@ def test_new_7_main_without_custom_provenance_is_refused(tmp_path, monkeypatch, 
         monkeypatch.setattr(main, name, getattr(rr, name))
     with monkeypatch.context() as context:
         context.setattr(custom, "_is_rs_custom_stale", historical._is_rs_custom_stale)
+        context.setattr(main, "randomize_contour", with_symmetric_erosion(main.randomize_contour))
         before = _produce(main, completion, course, config, rob_config=main_cfg)
     meta_path.write_text(json.dumps(current_meta))
     assert not rr._compatible_main_measured_code(
-        before[1], rr._current_robustness_code_identity(), course_dir=course, custom_structures_config=active,
+        before[1], HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course, custom_structures_config=active,
     )
     with pytest.raises(ValueError, match="different code"):
         rr.admit_robustness_cohort_course(course, patient_id="P1", course_id="C1",
@@ -587,8 +598,7 @@ def test_identity_certificate_refuses_ambiguous_historical_sources(tmp_path, mon
     cfg.perturbation.apply_to_structures = ['*']
     before = _produce(main, completion, course, config, rob_config=cfg)
     payload = before[1]
-    current = rr._current_robustness_code_identity()
-    assert rr._compatible_main_measured_code(payload, current, course_dir=course)
+    assert rr._compatible_main_measured_code(payload, HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course)
     fixture = Path(__file__).with_name('roi_identity_legacy_certificate_fixture.py.txt').read_bytes()
     assert hashlib.sha256(fixture).hexdigest() == '8216e67aa64cfab790ad535e3c2cac979540549862440eba540c8d1d92818035'
     namespace = dict(vars(rr))
@@ -610,5 +620,5 @@ def test_identity_certificate_refuses_ambiguous_historical_sources(tmp_path, mon
     enumeration = rr._evaluated_robustness_sources(
         course, contract=contract, configuration=payload['effective_configuration'])
     payload['source_bindings'] = enumeration['source_bindings']
-    assert historical(payload, current, course_dir=course)
-    assert not rr._compatible_main_measured_code(payload, current, course_dir=course)
+    assert historical(payload, HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course)
+    assert not rr._compatible_main_measured_code(payload, HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course)

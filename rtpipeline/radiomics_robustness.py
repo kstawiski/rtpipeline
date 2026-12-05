@@ -45,6 +45,7 @@ import time
 from dataclasses import asdict, dataclass, field, is_dataclass
 from multiprocessing import TimeoutError as MPTimeoutError
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple
 
 import numpy as np
@@ -2974,13 +2975,15 @@ def randomize_contour(
     rng: Optional[np.random.Generator] = None,
 ) -> sitk.Image:
     """
-    Apply a reproducible random physical-space boundary offset.
+    Apply a reproducible random voxel-centre erosion or dilation.
 
-    A signed distance map avoids the anisotropic-voxel error caused by forcing
-    a one-voxel kernel in every dimension. Each realization randomly chooses an
-    inward or outward displacement between 50% and 100% of the configured
-    maximum. Raises ``GeometricNotExtractable`` (``contour_outside_image``) if
-    an outward realization extends beyond the image boundary.
+    Each realization randomly chooses a direction and a radius between 50%
+    and 100% of the configured maximum. Erosion keeps foreground voxels whose
+    centres are farther than the radius from every background voxel centre in
+    the image. Dilation includes voxels whose centres are within the radius
+    of a foreground voxel centre. Both use Euclidean distance in physical
+    space. Raises ``GeometricNotExtractable`` (``contour_outside_image``) if
+    dilation reaches a voxel centre beyond the image boundary.
 
     Args:
         mask: Binary SimpleITK image
@@ -3016,16 +3019,19 @@ def randomize_contour(
         region = tuple(slice(None) for _ in array.shape)
         distance_mask = mask
     binary = sitk.Cast(distance_mask > 0, sitk.sitkUInt8)
+    magnitude_mm = float(rng.uniform(0.5 * randomization_mm, randomization_mm))
+    inward = rng.random() < 0.5
     signed_distance = sitk.SignedMaurerDistanceMap(
         binary,
         insideIsPositive=True,
         squaredDistance=False,
         useImageSpacing=True,
+        backgroundValue=int(inward),
     )
-    magnitude_mm = float(rng.uniform(0.5 * randomization_mm, randomization_mm))
-    inward = rng.random() < 0.5
     if inward:
-        result = signed_distance > magnitude_mm
+        # With background voxels as the Maurer object, its exterior (the
+        # original foreground) has negative distance to the nearest background.
+        result = signed_distance < -magnitude_mm
     else:
         if has_fg:
             # An outward offset clips the image boundary iff a 1-voxel halo
@@ -4684,6 +4690,9 @@ def _extract_features_for_masks_uncached(
 # Robustness Metrics Computation
 # ============================================================================
 
+_PINGOUIN_OPTIONS_LOCK = Lock()
+
+
 def compute_icc_pingouin(
     df: pd.DataFrame,
     icc_config: ICCConfig,
@@ -4738,13 +4747,24 @@ def compute_icc_pingouin(
     else:
         df_balanced = df
 
-    icc_res = pg.intraclass_corr(
-        data=df_balanced,
-        targets="subject",
-        raters="rater",
-        ratings="value",
-        nan_policy="raise"  # Fail loudly if data is still unbalanced
-    )
+    # Pingouin rounds confidence limits when formatting its result table.
+    # Serialize ICC calls here so each call restores its own option snapshot.
+    ci_options = {"round.column.CI95%": None, "round.column.CI95": None}
+    with _PINGOUIN_OPTIONS_LOCK:
+        previous_options = pg.options.copy()
+        pg.options.update(ci_options)
+        try:
+            icc_res = pg.intraclass_corr(
+                data=df_balanced,
+                targets="subject",
+                raters="rater",
+                ratings="value",
+                nan_policy="raise",
+            )
+        finally:
+            for key in ci_options.keys() - previous_options.keys():
+                pg.options.pop(key, None)
+            pg.options.update(previous_options)
 
     # Pingouin 0.6 renamed the historical ICC1/2/3 labels while retaining
     # the same Shrout-Fleiss/McGraw-Wong estimands.
@@ -4767,17 +4787,23 @@ def compute_icc_pingouin(
         )
     row = filtered.iloc[0]
 
+    icc = float(row["ICC"])
+    # A negative F at perfect agreement can arise when subtraction in the
+    # ANOVA leaves a negative residual mean square. Cap the resulting overshoot.
+    perfect_agreement_roundoff = icc >= 1.0 and row["F"] < 0.0
     result = {
-        "icc": float(row["ICC"]),
+        "icc": 1.0 if perfect_agreement_roundoff else icc,
         "n_subjects_dropped": int(incomplete_subjects),
         "n_subjects_complete": int(complete_subjects),
     }
 
     if icc_config.ci:
         ci_column = "CI95%" if "CI95%" in row.index else "CI95"
-        ci = row[ci_column]
-        result["icc_ci95_low"] = float(ci[0])
-        result["icc_ci95_high"] = float(ci[1])
+        low, high = map(float, row[ci_column])
+        if perfect_agreement_roundoff:
+            low, high = min(low, 1.0), min(high, 1.0)
+        result["icc_ci95_low"] = low
+        result["icc_ci95_high"] = high
     else:
         result["icc_ci95_low"] = np.nan
         result["icc_ci95_high"] = np.nan

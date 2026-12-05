@@ -3136,7 +3136,7 @@ wheels = [
 
 [[package]]
 name = "rtpipeline"
-version = "3.0.11"
+version = "3.0.12"
 source = { editable = "." }
 dependencies = [
     { name = "dicom2nifti" },

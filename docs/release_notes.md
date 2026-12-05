@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 3.0.12 — 2026-12-05
+
+- Inward contour perturbations remove voxels whose centres lie within the
+  offset radius of a background voxel centre, using the image spacing. The
+  robustness stage recomputes measurements produced by earlier versions.
+- Radiomics robustness summaries retain full precision for ICC confidence
+  limits. Stability classification uses the lower limit when available.
+
 ## 3.0.11 — 2026-12-05
 
 - RTSTRUCT masks on a planning CT equalized by dcm2niix use the nearest acquired
