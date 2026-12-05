@@ -28,6 +28,8 @@ from pydicom.uid import ExplicitVRLittleEndian, ImplicitVRLittleEndian
 logger = logging.getLogger(__name__)
 
 CONVERSION_METHOD = "dcm2niix_signed_staging_equalized"
+NATIVE_EQUALIZED_METHOD = "dcm2niix_native_equalized"
+EQUALIZED_VOLUME = "dcm2niix equalized (_Eq_) volume"
 CONVERSION_REASON = (
     "dcm2niix could not equalize non-uniform slice spacing of unsigned 16-bit CT data"
 )
@@ -52,6 +54,30 @@ def _is_nifti(path: Path) -> bool:
 
 def _is_equalized(path: Path) -> bool:
     return "_Eq_" in path.name
+
+
+def equalized_conversion(conversion):
+    """Return the equalization record for a published CT, including hygiene outputs."""
+    if not isinstance(conversion, dict):
+        return None
+    from .ct_series_hygiene import METHOD as HYGIENE_METHOD
+
+    if conversion.get("method") == HYGIENE_METHOD:
+        conversion = conversion.get("downstream_conversion")
+    if (isinstance(conversion, dict)
+            and conversion.get("method") in (CONVERSION_METHOD, NATIVE_EQUALIZED_METHOD)
+            and conversion.get("published_volume") == EQUALIZED_VOLUME):
+        return conversion
+    return None
+
+
+def planning_ct_equalization(contract):
+    """Return the equalized reference and provenance from a validated course contract."""
+    provenance = (getattr(contract, "planning_ct", None) or {}).get("nifti_provenance") or {}
+    conversion = provenance.get("nifti_conversion") if isinstance(provenance, dict) else None
+    if equalized_conversion(conversion) is not None:
+        return contract.planning_ct_nifti, conversion
+    return None, None
 
 
 def _inspect_series(ct_dir: Path) -> tuple[list[tuple[Path, int]], dict[str, Any]]:
@@ -231,7 +257,7 @@ def convert_nonuniform_unsigned_ct(
             "unequalized volume from the staged copy equals dcm2niix's unequalized volume "
             "of the original series (voxel values, shape, affine)"
         ),
-        "published_volume": "dcm2niix equalized (_Eq_) volume",
+        "published_volume": EQUALIZED_VOLUME,
         **evidence,
     }
     logger.warning(

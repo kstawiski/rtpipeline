@@ -1006,13 +1006,99 @@ def create_scoped_rtstruct(ct_dir: Path, rs_path: Path):
     return ScopedRTStruct(dataset, series_data)
 
 
-def rtstruct_mask_to_image(mask, series_data, reference):
+EQUALIZED_SLICE_MAPPING = "equalized_slice_mapping"
+EQUALIZED_SLICE_RULE = "nearest_source_slice_ties_lower_normal_position"
+
+
+def _equalized_mask_stack(array, slices, conversion, reject):
+    """Apply a converter-selected subset, conserving exactly equivalent references."""
+    kept = set(conversion.get("kept_sop_instance_uids") or ())
+    if not kept:
+        return array, slices
+    if array.shape[2] != len(slices):
+        reject("mask does not have the source rows, columns, slices layout")
+    selected = [i for i, image in enumerate(slices) if str(image.SOPInstanceUID) in kept]
+    if len(selected) != len(kept) or {str(slices[i].SOPInstanceUID) for i in selected} != kept:
+        reject("equalized planning CT stack is incomplete")
+    if len(selected) == len(slices):
+        return array, slices
+
+    def plane(image):
+        return (int(image.Rows), int(image.Columns), tuple(image.ImagePositionPatient),
+                tuple(image.ImageOrientationPatient), tuple(image.PixelSpacing), str(image.FrameOfReferenceUID))
+
+    mask = array[:, :, selected]
+    by_plane = {plane(slices[index]): target for target, index in enumerate(selected)}
+    for index, image in enumerate(slices):
+        if str(image.SOPInstanceUID) not in kept and np.any(array[:, :, index]):
+            target = by_plane.get(plane(image))
+            if target is None:
+                reject("RTSTRUCT mask occupies an excluded CT plane without an exact counterpart")
+            mask[:, :, target] = np.logical_or(mask[:, :, target], array[:, :, index])
+    return mask, [slices[i] for i in selected]
+
+
+def _equalized_mask_array(array, geometries, size, ref_basis, ref_origin, inverse, reject):
+    """Use the higher dcm2niix interpolation weight for a binary label."""
+    _, _, spacing, orientation, _, normal, _ = geometries[0]
+    axis_tolerance = 2e-5
+    corner_tolerance_mm = 0.01
+    in_plane = inverse @ np.column_stack((orientation[1] * spacing[0], orientation[0] * spacing[1]))
+    permutation = np.rint(in_plane).astype(int)
+    if not (np.allclose(in_plane, permutation, atol=axis_tolerance, rtol=0)
+            and np.all(np.sum(np.abs(permutation), axis=0) == 1)
+            and np.all(np.sum(np.abs(permutation), axis=1) <= 1)):
+        reject("axes are not an exact permutation/flip in plane")
+    slice_axis = int(np.flatnonzero(~permutation.any(axis=1))[0])
+    slice_step = ref_basis[:, slice_axis]
+    if np.linalg.norm(np.cross(slice_step, normal)) > axis_tolerance * np.linalg.norm(slice_step):
+        reject("reference slices are not parallel to source slices")
+    normal_step = slice_step @ normal
+    permutation = np.column_stack((permutation, np.eye(3, dtype=int)[:, slice_axis]))
+    axes = np.argmax(np.abs(permutation), axis=1)
+    plane_axes = axes != 2
+    if not np.array_equal(np.asarray(array.shape)[axes[plane_axes]], size[plane_axes]):
+        reject("in-plane grid extents differ")
+    signs = permutation[np.arange(3), axes]
+    offset = np.where(signs < 0, size - 1, 0)
+    for rows, columns, sp, orient, pos, _, _ in geometries:
+        if not (np.isfinite(sp).all() and np.all(np.asarray(sp) > 0)
+                and np.allclose(orient @ orient.T, np.eye(2), atol=axis_tolerance, rtol=0)
+                and np.allclose(orient, orientation, atol=axis_tolerance, rtol=0)):
+            reject("invalid DICOM orientation or spacing")
+        for r, c in ((0, 0), (rows - 1, 0), (0, columns - 1), (rows - 1, columns - 1)):
+            physical = np.asarray(pos) + r * orient[1] * sp[0] + c * orient[0] * sp[1]
+            mapped = ref_origin + ref_basis @ (offset + permutation @ np.array((r, c, 0)))
+            delta = physical - mapped
+            in_plane_delta = delta - (delta @ normal / normal_step) * slice_step
+            if not np.isfinite(physical).all() or np.linalg.norm(in_plane_delta) > corner_tolerance_mm:
+                reject("DICOM and reference in-plane voxel centers do not coincide")
+
+    source = np.asarray([geometry[4] for geometry in geometries]) @ normal
+    order = np.argsort(source)
+    source = source[order]
+    steps = np.diff(source)
+    if steps.size < 2 or np.any(steps <= 0) or np.allclose(steps, steps[0], atol=1e-4, rtol=0):
+        reject("equalization requires distinct, non-uniform source slice positions")
+    reference = (ref_origin + ref_basis @ offset) @ normal + np.arange(size[slice_axis]) * normal_step
+    if reference.min() < source[0] - corner_tolerance_mm or reference.max() > source[-1] + corner_tolerance_mm:
+        reject("equalized reference would extrapolate beyond the source slice positions")
+    high = np.searchsorted(source, reference).clip(1, len(source) - 1)
+    low = high - 1
+    nearest = np.where(reference - source[low] <= source[high] - reference, low, high)
+    xyz = array.transpose(tuple(axes))
+    xyz = xyz[tuple(slice(None, None, int(sign)) for sign in signs)]
+    return np.take(xyz, order[nearest], axis=slice_axis), float(np.max(np.abs(reference - source[nearest])))
+
+
+def rtstruct_mask_to_image(mask, series_data, reference, *, conversion=None, geometry_mapping=None):
     """Place an rt-utils (rows, columns, slices) mask on an equivalent LPS grid.
 
     Slice order is the order of ``builder.series_data``. Only a bijective axis
     permutation/flip is allowed: no interpolation, cropping, padding, slice
     regularization or shape-based inference. Every source slice's corners must
-    agree within 0.01 mm (DICOM/NIfTI numeric precision).
+    agree within 0.01 mm (DICOM/NIfTI numeric precision). For a reference bound
+    to a dcm2niix equalization record, only the slice-normal mapping may differ.
     """
     import SimpleITK as sitk
 
@@ -1023,6 +1109,12 @@ def rtstruct_mask_to_image(mask, series_data, reference):
     slices = list(series_data)
     if not slices or array.ndim != 3:
         reject("a 3-D mask and source DICOM geometry are required")
+    equalized = False
+    if conversion is not None:
+        from .nonuniform_ct_conversion import equalized_conversion
+        equalized = equalized_conversion(conversion) is not None
+        if equalized:
+            array, slices = _equalized_mask_stack(array, slices, conversion, reject)
     geometries = _slice_geometries(slices)
     rows, columns, spacing, orientation, origin, normal, _ = geometries[0]
     shape = np.array((rows, columns, len(slices)))
@@ -1038,6 +1130,15 @@ def rtstruct_mask_to_image(mask, series_data, reference):
         inverse = np.linalg.inv(ref_basis)
     except np.linalg.LinAlgError:
         reject("singular reference geometry")
+    if equalized:
+        xyz, distance = _equalized_mask_array(
+            array, geometries, size, ref_basis, ref_origin, inverse, reject,
+        )
+        image = sitk.GetImageFromArray(np.ascontiguousarray(xyz.transpose(2, 1, 0), dtype=np.uint8))
+        image.CopyInformation(reference)
+        if geometry_mapping is not None:
+            geometry_mapping.update(rule=EQUALIZED_SLICE_RULE, max_slice_normal_distance_mm=distance)
+        return image
     dz = 1.0
     if len(slices) == 1:
         for tag in ('SpacingBetweenSlices', 'SliceThickness'):

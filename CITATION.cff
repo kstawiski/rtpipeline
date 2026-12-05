@@ -1,13 +1,12 @@
 cff-version: 1.2.0
 message: >-
-  RTpipeline 3.0.10 is a published release. Cite it by version and by the DOI
-  archived for the v3.0.10 tag, and report the immutable git commit or container digest. Cite TotalSegmentator,
+  RTpipeline 3.0.11 is a published release. Cite it by version and by the DOI
+  archived for the v3.0.11 tag, and report the immutable git commit or container digest. Cite TotalSegmentator,
   PyRadiomics and, for imported structures, RTsegmentator and each segmentation
   model as well.
 title: "RTpipeline: Automated Radiotherapy DICOM Processing Pipeline"
 type: software
-version: 3.0.10
-date-released: "2026-12-01"
+version: 3.0.11
 license: MIT
 authors:
 - family-names: Stawiski
@@ -36,7 +35,7 @@ preferred-citation:
   - family-names: Stawiski
     given-names: Konrad
   title: 'RTpipeline: Automated Radiotherapy DICOM Processing Pipeline'
-  version: 3.0.10
+  version: 3.0.11
   year: 2026
   repository-code: https://github.com/kstawiski/rtpipeline
   url: https://github.com/kstawiski/rtpipeline

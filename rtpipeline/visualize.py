@@ -219,7 +219,10 @@ def generate_axial_review(course_dir: Path) -> Optional[Path]:
     ct_dir = contract.planning_ct_dir
     if ct_dir is None:
         return None
-    ct_img = _load_ct_sitk(ct_dir)
+    from .nonuniform_ct_conversion import planning_ct_equalization
+
+    equalized_nifti, conversion = planning_ct_equalization(contract)
+    ct_img = sitk.ReadImage(str(equalized_nifti)) if equalized_nifti else _load_ct_sitk(ct_dir)
     if ct_img is None:
         return None
     ct_arr = sitk.GetArrayFromImage(ct_img)
@@ -252,7 +255,7 @@ def generate_axial_review(course_dir: Path) -> Optional[Path]:
                 from .rtstruct_geometry import rtstruct_mask_to_image
 
                 m3d = sitk.GetArrayFromImage(
-                    rtstruct_mask_to_image(m3d, rt.series_data, ct_img)
+                    rtstruct_mask_to_image(m3d, rt.series_data, ct_img, conversion=conversion)
                 ).astype(bool)
                 pal = _roi_palette([roi])
                 color = pal[roi]
@@ -286,7 +289,7 @@ def generate_axial_review(course_dir: Path) -> Optional[Path]:
                 from .rtstruct_geometry import rtstruct_mask_to_image
 
                 m3d = sitk.GetArrayFromImage(
-                    rtstruct_mask_to_image(m3d, rt.series_data, ct_img)
+                    rtstruct_mask_to_image(m3d, rt.series_data, ct_img, conversion=conversion)
                 ).astype(bool)
                 pal = _roi_palette([roi])
                 color = pal[roi]
@@ -323,7 +326,7 @@ def generate_axial_review(course_dir: Path) -> Optional[Path]:
                 from .rtstruct_geometry import rtstruct_mask_to_image
 
                 m3d = sitk.GetArrayFromImage(
-                    rtstruct_mask_to_image(m3d, rt.series_data, ct_img)
+                    rtstruct_mask_to_image(m3d, rt.series_data, ct_img, conversion=conversion)
                 ).astype(bool)
                 pal = _roi_palette([roi])
                 color = pal[roi]
