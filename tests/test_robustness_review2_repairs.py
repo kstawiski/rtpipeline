@@ -23,7 +23,9 @@ from rtpipeline import robustness_completion as rc
 from rtpipeline.config_dependencies import migrate_legacy_robustness_receipts
 from rtpipeline.course_manifest import read_course_manifest
 from test_robustness_consumer_integration import _build_courses, _run_course, _write_manifest
-from test_robustness_producer_equivalence import _layout, _produce, _custom_metadata, main_producer, one_itk_thread  # noqa: F401
+from test_robustness_producer_equivalence import (  # noqa: F401
+    HISTORICAL_CERTIFICATE_RECEIVER, _layout, _produce, _custom_metadata, main_producer, one_itk_thread,
+)
 from test_robustness_review_repairs import _course
 from test_robustness_selection_unmatched import _ledger
 from test_robustness_snakefile_parse import SNAKEFILE_PATH, parse_snakefile_source
@@ -170,7 +172,7 @@ def test_certificate_refuses_stale_custom(tmp_path, monkeypatch, main_producer, 
         (course / "metadata/rs_custom_meta.json").unlink()
     check = _is_rs_custom_stale if real_check else lambda *a: True
     monkeypatch.setattr("rtpipeline.custom_structures_rtstruct._is_rs_custom_stale", check)
-    assert not rr._compatible_main_measured_code(before[1], rr._current_robustness_code_identity(), course_dir=course)
+    assert not rr._compatible_main_measured_code(before[1], HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course)
 
 
 @pytest.mark.parametrize("geometry", ["POINT", "UNPARSEABLE"])
@@ -180,7 +182,7 @@ def test_certificate_refuses_copied_custom_rows(tmp_path, monkeypatch, main_prod
     _custom_metadata(course, config.custom_structures_config, rr.load_course_contract(course), monkeypatch)
     before = _produce(main, completion, course, config)
     assert [(r["segmentation_source"], r["roi_name"]) for r in before[1]["rows"]] == [("Manual", "CTV"), ("Custom", "CTV")]
-    assert not rr._compatible_main_measured_code(before[1], rr._current_robustness_code_identity(), course_dir=course)
+    assert not rr._compatible_main_measured_code(before[1], HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course)
 
 
 def test_certificate_never_loads_ct_and_admits_benign_voxel_model(tmp_path, monkeypatch, main_producer):
@@ -189,7 +191,7 @@ def test_certificate_never_loads_ct_and_admits_benign_voxel_model(tmp_path, monk
     path.rename(path.with_name("colon.nii.gz"))
     before = _produce(main, completion, course, config)
     monkeypatch.setattr(rm, "_load_series_image", lambda *a: pytest.fail("certificate loaded CT"))
-    assert rr._compatible_main_measured_code(before[1], rr._current_robustness_code_identity(), course_dir=course)
+    assert rr._compatible_main_measured_code(before[1], HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course)
 
 
 def test_certificate_refuses_existing_unselected_target(tmp_path, monkeypatch, main_producer):
@@ -202,7 +204,7 @@ def test_certificate_refuses_existing_unselected_target(tmp_path, monkeypatch, m
     ds.ROIContourSequence.append(contours)
     ds.save_as(path)
     before = _produce(main, completion, course, config)
-    assert not rr._compatible_main_measured_code(before[1], rr._current_robustness_code_identity(), course_dir=course)
+    assert not rr._compatible_main_measured_code(before[1], HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course)
 
 
 def test_relocated_physical_export_and_stale_sibling(tmp_path, monkeypatch):
@@ -440,7 +442,7 @@ def test_certificate_refuses_unknown_custom_configuration(tmp_path, monkeypatch,
     before = _produce(main, completion, course, config)
     meta = course / "metadata/rs_custom_meta.json"
     meta.write_text(json.dumps({"custom_config_sha256": config_digest}))
-    assert not rr._compatible_main_measured_code(before[1], rr._current_robustness_code_identity(), course_dir=course)
+    assert not rr._compatible_main_measured_code(before[1], HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course)
 
 
 def test_benign_voxel_omission_never_hides_a_later_target(tmp_path, monkeypatch):

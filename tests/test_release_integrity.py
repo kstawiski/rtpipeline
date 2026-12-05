@@ -44,14 +44,29 @@ def test_release_version_is_synchronized():
     assert f'LABEL version="{version}"' in dockerfile
 
 
+DCM2NIIX_VERSION = "1.0.20260416"
+
+
 def test_dcm2niix_download_is_pinned_and_checksum_verified():
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-    assert "releases/download/v1.0.20230411/dcm2niix_lnx.zip" in dockerfile
+    assert f"releases/download/v{DCM2NIIX_VERSION}/dcm2niix_lnx.zip" in dockerfile
     assert (
-        "cb59f0096bf9cd58d69e4a0d0ebae2b295be3d05a70021f99947b090898d9245"
+        "e88b40f6ebbcf9f47ebfdd7bb5f0127297cb7e8b06266a91a4642b5814031bd0"
         in dockerfile
     )
     assert "sha256sum -c -" in dockerfile
+    assert f'grep -q "v{DCM2NIIX_VERSION}"' in dockerfile
+
+
+def test_conda_environments_pin_the_container_dcm2niix():
+    # The conda converter comes first on the container PATH, so it must be the pinned one.
+    for name in ("rtpipeline.yaml", "rtpipeline-local.yaml"):
+        spec = yaml.safe_load((ROOT / "envs" / name).read_text(encoding="utf-8"))
+        converters = [
+            item for item in spec["dependencies"]
+            if isinstance(item, str) and item.split("=")[0].strip() == "dcm2niix"
+        ]
+        assert converters == [f"dcm2niix={DCM2NIIX_VERSION}"], name
 
 
 def test_container_context_keeps_files_required_by_its_full_test_suite():

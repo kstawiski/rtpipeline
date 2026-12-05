@@ -78,6 +78,7 @@ from .roi_requiredness import (
     DenominatorLedger,
     FAILED_RADIOMICS_FEATURE_COMPLETENESS,
     FAILED_RADIOMICS_RESOURCE_LIMIT,
+    ROI_MASK_EMPTY_AFTER_EQUALIZATION,
     Requiredness,
     assess_custom_applicability,
     dependency_state_from_observation,
@@ -311,14 +312,18 @@ def _worker_init(
     max_voxels: int,
     base_timeout: int,
     series_uid: Optional[str] = None,
+    equalized_nifti: Path | None = None,
+    conversion=None,
 ) -> None:
     # Apply OpenMP/BLAS thread limits inside each worker.
     _apply_thread_limit(_resolve_thread_limit(thread_limit) or 1)
 
-    from .radiomics import _extractor, _extractor_large_roi, _load_contracted_series_image, _load_series_image
+    from .radiomics import _extractor, _extractor_large_roi, _load_contracted_series_image, _load_equalized_ct, _load_series_image
 
     ct_path = Path(ct_dir)
-    img = _load_contracted_series_image(_load_series_image, ct_path, series_uid)
+    img = _load_equalized_ct(equalized_nifti, ct_path, series_uid) if equalized_nifti else _load_contracted_series_image(
+        _load_series_image, ct_path, series_uid,
+    )
     ext = _extractor(config, "CT")
     ext_large = _extractor_large_roi(config, "CT")
 
@@ -328,6 +333,7 @@ def _worker_init(
             "ct_dir": ct_path,
             "config": config,
             "img": img,
+            "conversion": conversion,
             "extractor": ext,
             "extractor_large": ext_large,
             "builders": {},
@@ -621,6 +627,7 @@ def _record_roi_outcome(
         (record for record in record_list if record.get("extraction_status") == status),
         record_list[0] if record_list else {},
     )
+    structural_code = text_or(failure_record, "roi_structural_code")
     roi_failures.append(
         {
             "roi_name": task.roi_name,
@@ -628,6 +635,8 @@ def _record_roi_outcome(
             "status": text_or(failure_record, "extraction_status", "failed"),
             "failure_kind": text_or(failure_record, "extraction_failure_kind", "extraction_error"),
             "reason": text_or(failure_record, "extraction_status_detail", "unknown error"),
+            **({"structural_code": structural_code}
+               if structural_code == ROI_MASK_EMPTY_AFTER_EQUALIZATION else {}),
         }
     )
 
@@ -795,9 +804,23 @@ def _extract_one_with_geometry(task: _RoiTask) -> List[Dict[str, Any]]:
 
     import SimpleITK as sitk
     import numpy as np
-    mask_img = _mask_from_array_like(img, mask.astype(bool), series_data=getattr(builder, "series_data", None))
+    conversion = _WORKER_STATE.get("conversion")
+    mask_img = _mask_from_array_like(img, mask.astype(bool), series_data=getattr(builder, "series_data", None),
+                                     conversion=conversion)
     mask_bool = np.moveaxis(sitk.GetArrayFromImage(mask_img), 0, -1) > 0
     if not mask_bool.any():
+        if conversion is not None and mask.any():
+            detail = (
+                f"ROI {task.roi_name} from {task.source} produced an empty mask "
+                f"after equalization [{ROI_MASK_EMPTY_AFTER_EQUALIZATION}]"
+            )
+            if _task_is_required(task):
+                raise RadiomicsRegionExtractionError(detail, failure_kind="degenerate_mask")
+            return _status_records(
+                task, "failed", detail,
+                failure_kind="degenerate_mask",
+                metadata={"roi_structural_code": ROI_MASK_EMPTY_AFTER_EQUALIZATION},
+            )
         raise RadiomicsRegionExtractionError(
             f"ROI {task.roi_name} from {task.source} produced an empty required mask",
             failure_kind="degenerate_mask",
@@ -1175,8 +1198,11 @@ def parallel_radiomics_for_course(
             f"Failed importing radiomics extractor for {course_dir}: {exc}"
         ) from exc
 
+    from .nonuniform_ct_conversion import planning_ct_equalization
+
     contracted_ct_uid = str(contract.planning_ct.get("series_instance_uid") or "").strip() or None
-    if _load_contracted_series_image(_load_series_image, ct_dir, contracted_ct_uid) is None:
+    equalized_nifti, conversion = planning_ct_equalization(contract)
+    if equalized_nifti is None and _load_contracted_series_image(_load_series_image, ct_dir, contracted_ct_uid) is None:
         _invalidate_radiomics_outputs(out_path)
         raise RadiomicsCourseExtractionError(
             f"CT series is present but unreadable for radiomics in {course_dir}"
@@ -1810,6 +1836,7 @@ def parallel_radiomics_for_course(
             initargs=(
                 str(ct_dir), config, thread_limit, skip_rois, min_voxels,
                 max_voxels, base_task_timeout, contracted_ct_uid,
+                *((equalized_nifti, conversion) if equalized_nifti else ()),
             ),
         )
         futures: Dict[Any, _RoiTask] = {}

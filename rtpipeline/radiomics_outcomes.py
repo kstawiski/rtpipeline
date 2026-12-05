@@ -228,6 +228,7 @@ def outcome_from_output(
     """Read persisted outcomes and reject failed or missing required ROI arms."""
     import pandas as pd
     from .radiomics_ct_contract import base_identity_key, read_authoritative_ct_publication
+    from .roi_requiredness import ROI_MASK_EMPTY_AFTER_EQUALIZATION
 
     output_path = Path(output_path)
     parquet_path = output_path.with_suffix(".parquet")
@@ -288,6 +289,7 @@ def outcome_from_output(
                 (candidate for candidate in group if candidate.get("extraction_status") == status),
                 row,
             )
+            structural_code = text_or(failure_row, "roi_structural_code")
             failures.append(
                 {
                     "roi_name": roi_name,
@@ -295,6 +297,8 @@ def outcome_from_output(
                     "status": str(status),
                     "failure_kind": text_or(failure_row, "extraction_failure_kind", "extraction_error"),
                     "reason": text_or(failure_row, "extraction_status_detail", "unknown error"),
+                    **({"structural_code": structural_code}
+                       if structural_code == ROI_MASK_EMPTY_AFTER_EQUALIZATION else {}),
                 }
             )
             required = any(

@@ -220,9 +220,10 @@ def test_organize_tree_matches_pinned_baseline(tmp_path, monkeypatch, caplog, co
     for course in courses_after:
         related = json.loads((course.dirs.metadata / 'case_metadata.json').read_text())['dicom_related_files']
         assert related == sorted(original_related[str(course.dirs.root)])
-    # The optional failure/conversion evidence field is new; ordinary course
-    # outputs retain the pinned baseline's values and have no such evidence.
-    expected_courses = [dict(asdict(course), planning_ct_conversion={}) for course in courses_before]
+    # Ordinary courses retain the pinned values and carry no CT exclusion or
+    # conversion evidence.
+    expected_courses = [dict(asdict(course), planning_ct_conversion={}, planning_ct_exclusion=None)
+                        for course in courses_before]
     assert [asdict(course) for course in courses_after] == expected_courses
     # The current source identity additionally hashes source bytes. The source
     # namespace, scope and projected scientific rows still match the baseline.

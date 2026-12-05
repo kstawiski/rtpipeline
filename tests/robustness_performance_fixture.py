@@ -16,6 +16,23 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = '5de543a'
 
 
+def with_symmetric_erosion(archived_contour):
+    """Use the full image for inward offsets and keep the archived outward operation."""
+    def reference(mask, randomization_mm, rng):
+        state = rng.bit_generator.state
+        magnitude = rng.uniform(0.5 * randomization_mm, randomization_mm)
+        if rng.random() >= 0.5:
+            rng.bit_generator.state = state
+            return archived_contour(mask, randomization_mm, rng)
+        background = sitk.Cast(mask <= 0, sitk.sitkUInt8)
+        distance = sitk.SignedMaurerDistanceMap(
+            background, insideIsPositive=False, squaredDistance=False, useImageSpacing=True,
+        )
+        return distance > magnitude
+
+    return reference
+
+
 def baseline():
     """Compile verbatim function definitions from the pinned git object."""
     namespace = dict(vars(rr))

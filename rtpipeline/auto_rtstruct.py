@@ -1059,7 +1059,10 @@ def build_auto_rtstruct(course_dir: Path) -> Optional[Path]:
         logger.error("rt-utils not available: %s", e)
         return _failed(f"rt-utils is unavailable: {e}")
 
-    ct_img = _load_ct_image(ct_dir)
+    from .nonuniform_ct_conversion import planning_ct_equalization
+
+    equalized_nifti, _ = planning_ct_equalization(contract)
+    ct_img = sitk.ReadImage(str(equalized_nifti)) if equalized_nifti else _load_ct_image(ct_dir)
     if ct_img is None:
         return _failed("planning CT could not be loaded")
 

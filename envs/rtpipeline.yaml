@@ -20,7 +20,7 @@ dependencies:
   - torchaudio=2.3.*
   - pytorch-cuda=12.1
   - nibabel
-  - dcm2niix
+  - dcm2niix=1.0.20260416  # Same converter as the Dockerfile download; equalized grids depend on it
   - nnunet=1.7.*
   - batchgenerators
   - future
