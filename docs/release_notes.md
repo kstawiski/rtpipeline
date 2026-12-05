@@ -9,6 +9,8 @@
   robustness stage recomputes measurements produced by earlier versions.
 - Radiomics robustness summaries retain full precision for ICC confidence
   limits. Stability classification uses the lower limit when available.
+- ICC estimates and confidence limits use stable variance calculations. Exact
+  agreement across raters gives an ICC of 1 when ratings vary across subjects.
 
 ## 3.0.11 — 2026-12-05
 

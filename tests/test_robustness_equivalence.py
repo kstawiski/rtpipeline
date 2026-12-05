@@ -15,8 +15,8 @@ column order and Arrow types. Since 2026-09-24 course tables are written in
 ROBUSTNESS_TABLE_ROW_ORDER, so Parquet rows are compared in canonical order
 and the table byte size is masked; cohort CoV, which depends on that order
 in its last bits, is recomputed from the base revision's raw values in the
-new order. ICC, its confidence limits and their stability classification
-are checked against the current aggregation of the same base raw values.
+new order. Unchanged ICC estimates come from the archived workbook. Analytic
+mean squares and the published classification rule provide the other expectations.
 
 The inputs cover the paths the fix touches without triggering it: healthy
 RS_custom and custom-model sources, an unselected unparseable Manual ROI
@@ -54,6 +54,7 @@ import pyarrow.parquet as pq
 import pydicom
 import pytest
 import yaml
+from scipy.stats import f
 
 from rasterizer_provenance_test_utils import (
     HISTORICAL_PROVENANCE_FIELDS, RASTERIZER_PROVENANCE_FIELDS, measurement_table_and_schema,
@@ -226,49 +227,122 @@ def _normalize_frame(frame: pd.DataFrame, ids) -> pd.DataFrame:
     return frame
 
 
-RECOMPUTED_SUMMARY_COLUMNS = [
-    "cov_pct", "cov_pct_q1", "cov_pct_q3", "icc_ci95_low", "icc_ci95_high",
-    "robustness_label", "pass_seg_perturb",
-]
+COV_COLUMNS = ["cov_pct", "cov_pct_q1", "cov_pct_q3"]
+ICC_CI_COLUMNS = ["icc_ci95_low", "icc_ci95_high"]
 SUMMARY_KEYS = ["structure", "segmentation_source", "extraction_arm", "feature_name"]
+
+
+def _analytic_icc3(ratings):
+    """ICC(3,1) from pairwise two-way contrasts and the F distribution."""
+    n, k = ratings.shape
+    if n < 2 or k < 2 or n * k < 5:
+        return np.nan, np.nan, np.nan
+
+    ms_subject = k * np.var(ratings.mean(axis=1), ddof=1)
+    first_rater, second_rater = np.triu_indices(k, 1)
+    first_subject, second_subject = np.triu_indices(n, 1)
+    rater_differences = ratings[:, first_rater] - ratings[:, second_rater]
+    contrasts = rater_differences[first_subject, :] - rater_differences[second_subject, :]
+    ms_error = np.square(contrasts).sum() / (n * k * (n - 1) * (k - 1))
+    if ms_error == 0:
+        return (1.0, 1.0, 1.0) if ms_subject > 0 else (np.nan, np.nan, np.nan)
+
+    ratio = ms_subject / ms_error
+    subject_df, error_df = n - 1, (n - 1) * (k - 1)
+    f_low = ratio / f.isf(0.025, subject_df, error_df)
+    f_high = ratio * f.isf(0.025, error_df, subject_df)
+    return tuple((value - 1) / (value + k - 1) for value in (ratio, f_low, f_high))
+
+
+def _expected_group_metrics(rows, rob_config):
+    subjects = ["patient_id", "course_id"]
+    wide = rows.pivot(index=subjects, columns="perturbation_id", values="value")
+    assert not wide.isna().any().any()
+    assert rob_config.metrics.icc.icc_type == "ICC3" and rob_config.metrics.icc.ci
+    icc, low, high = _analytic_icc3(wide.to_numpy())
+
+    def subject_cov(group):
+        values = group.to_numpy()
+        if len(values) < 2 or not np.isfinite(values).all() or min(values) <= 0:
+            return np.nan
+        mean = np.mean(values)
+        return np.std(values, ddof=1) / mean * 100 if mean >= 1e-10 else np.nan
+
+    covs = rows.groupby(subjects)["value"].apply(subject_cov).dropna()
+    cov = float(np.median(covs)) if rob_config.metrics.cov_enabled and len(covs) else np.nan
+    q1, q3 = np.percentile(covs, [25, 75]) if len(covs) else (np.nan, np.nan)
+    threshold = rob_config.thresholds
+    score = icc if np.isnan(low) else low
+    if np.isnan(icc) or not rob_config.metrics.cov_enabled or len(covs) != len(wide):
+        label = "not_evaluable"
+    elif score >= threshold.icc_robust and cov <= threshold.cov_robust_pct:
+        label = "robust"
+    elif score >= threshold.icc_acceptable and cov <= threshold.cov_acceptable_pct:
+        label = "acceptable"
+    else:
+        label = "poor"
+    return {
+        "cov_pct": cov, "cov_pct_q1": q1, "cov_pct_q3": q3, "_analytic_icc": icc,
+        "icc_ci95_low": low, "icc_ci95_high": high, "robustness_label": label,
+        "pass_seg_perturb": label in {"robust", "acceptable"},
+    }
 
 
 def _with_recomputed_metrics(base_outputs: dict, workbook: str, sheet: str,
                              frame: pd.DataFrame, rob_config) -> pd.DataFrame:
-    """Apply current metric definitions to the archived producer's raw values.
-
-    CoV depends on course table row order in its last bits. ICC confidence
-    limits now retain full precision and feed stability classification. The ICC
-    estimate itself stays the base value, capped at 1.
-    """
+    """Derive changed workbook metrics independently from the archived raw values."""
     from rtpipeline import radiomics_robustness as rr
 
-    if "cov_pct" not in frame.columns or frame.empty:
+    if not set(COV_COLUMNS) & set(frame.columns) or frame.empty:
         return frame
     raw, _ = base_outputs[workbook.replace(".xlsx", "_raw_values.parquet")]
+    assert set(raw["robustness_status"]) == {"measured"}
     ordered = pd.concat(
         [rr._order_robustness_rows(course) for _, course in
          raw.groupby(["patient_id", "course_id"], sort=False)],
         ignore_index=True,
     )
-    group_columns = (
-        ["segmentation_source", "structure", "extraction_arm", "feature_name"]
-        if sheet.endswith("per_source") or sheet == "per_source_summary" else None
+    summary = pd.DataFrame([
+        {**dict(zip(SUMMARY_KEYS, keys)), **_expected_group_metrics(rows, rob_config)}
+        for keys, rows in ordered.groupby(SUMMARY_KEYS)
+    ])
+    metrics = COV_COLUMNS + ICC_CI_COLUMNS + ["robustness_label", "pass_seg_perturb"]
+    metrics = [column for column in metrics if column in frame.columns]
+    merged = frame.drop(columns=metrics).merge(
+        summary[SUMMARY_KEYS + metrics + ["_analytic_icc"]], on=SUMMARY_KEYS,
+        how="left", validate="one_to_one", indicator=True,
     )
-    summary = rr.summarize_feature_stability(ordered, rob_config, group_columns=group_columns)
-    metrics = [column for column in RECOMPUTED_SUMMARY_COLUMNS if column in frame.columns]
-    merged = frame.drop(columns=metrics).merge(summary[SUMMARY_KEYS + metrics], on=SUMMARY_KEYS,
-                                               how="left", validate="one_to_one")
-    assert len(merged) == len(frame)
+    assert merged["_merge"].eq("both").all()
     if "icc" in merged.columns:
-        # 3.0.12 caps a perfect-agreement roundoff overshoot at 1; every other ICC estimate equals the base.
-        merged["icc"] = merged["icc"].clip(upper=1.0)
+        analytic_icc = merged["_analytic_icc"]
+        archived_icc = merged["icc"]
+        # Normalize only the archived overshoot at an independently verified
+        # ICC of 1. Keep the archived estimate wherever it is accurate.
+        overshoot = analytic_icc.eq(1) & archived_icc.gt(1) & archived_icc.le(1 + 1e-12)
+        archived_icc = archived_icc.mask(overshoot, 1.0)
+        unchanged = np.isclose(archived_icc, analytic_icc, rtol=0, atol=1e-12, equal_nan=True)
+        merged["icc"] = archived_icc.where(unchanged, analytic_icc)
     # Store the recomputed values exactly as the cohort workbook stores values.
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         merged[list(frame.columns)].to_excel(writer, sheet_name=sheet[:31], index=False)
     buffer.seek(0)
     return pd.read_excel(buffer, sheet_name=sheet[:31])
+
+
+def _assert_summary_equal(observed, expected, obj):
+    assert list(observed.columns) == list(expected.columns), obj
+    limits = [column for column in ICC_CI_COLUMNS if column in expected.columns]
+    # Excel infers integer dtype for a column of all 1s.
+    for column in limits:
+        assert pd.api.types.is_numeric_dtype(observed[column]), (obj, column)
+    pd.testing.assert_frame_equal(
+        observed[limits].astype(float), expected[limits].astype(float),
+        check_exact=False, rtol=0, atol=1e-12, obj=obj,
+    )
+    pd.testing.assert_frame_equal(
+        observed.drop(columns=limits), expected.drop(columns=limits), check_exact=True, obj=obj,
+    )
 
 
 def _in_row_order(frame: pd.DataFrame) -> pd.DataFrame:
@@ -332,10 +406,10 @@ def _assert_equivalent(base: dict, current: dict, rob_config) -> None:
             for sheet, frame in expected.items():
                 frame = _with_recomputed_metrics(base["outputs"], key, sheet, frame, rob_config)
                 observed_frame = observed[sheet]
-                pd.testing.assert_frame_equal(
+                _assert_summary_equal(
                     _normalize_frame(observed_frame, current_ids),
                     _normalize_frame(frame, base_ids),
-                    check_exact=True, obj=f"{key}:{sheet}",
+                    obj=f"{key}:{sheet}",
                 )
         else:
             assert _normalize(observed, current_ids) == _normalize(expected, base_ids), key

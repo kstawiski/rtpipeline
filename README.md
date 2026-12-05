@@ -218,7 +218,7 @@ If you use RTpipeline in your research, cite the software itself:
 @software{rtpipeline_3_0_10,
   title = {RTpipeline: Automated Radiotherapy DICOM Processing Pipeline},
   author = {Stawiski, Konrad},
-  version = {3.0.11},
+  version = {3.0.12},
   url = {https://github.com/kstawiski/rtpipeline},
   year = {2026}
 }

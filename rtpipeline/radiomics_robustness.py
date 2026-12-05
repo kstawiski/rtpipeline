@@ -4691,6 +4691,121 @@ def _extract_features_for_masks_uncached(
 # ============================================================================
 
 _PINGOUIN_OPTIONS_LOCK = Lock()
+_ICC_TYPE_ALIASES = {
+    "ICC1": "ICC(1,1)",
+    "ICC2": "ICC(A,1)",
+    "ICC3": "ICC(C,1)",
+    "ICC1k": "ICC(1,k)",
+    "ICC2k": "ICC(A,k)",
+    "ICC3k": "ICC(C,k)",
+}
+
+
+def _icc_mean_squares(ratings: np.ndarray, consistency: bool):
+    offsets = ratings[0].astype(np.longdouble)
+    differences = ratings.astype(np.longdouble) - offsets
+    span = np.max(np.abs(differences), axis=0)
+    # Subtract in decimal when the float spacing at a rater offset is material
+    # and the round-trip values lie on a much coarser decimal grid.
+    offset_precision = np.abs(offsets) * np.finfo(ratings.dtype).eps
+    at_risk = np.flatnonzero((span > 0) & (offset_precision > 1e-9 * span))
+    decimal_offsets = False
+    if at_risk.size:
+        from decimal import Context, Decimal
+
+        decimal_context = Context(prec=34)
+        for column in at_risk:
+            values = [Decimal(str(value)) for value in ratings[:, column]]
+            decimal_step = 10.0 ** min(value.as_tuple().exponent for value in values)
+            if decimal_step <= 16 * offset_precision[column]:
+                continue
+            origin = values[0]
+            differences[:, column] = [
+                str(decimal_context.subtract(value, origin)) for value in values
+            ]
+            decimal_offsets = True
+
+    n, k = ratings.shape
+    column_means = differences.mean(axis=0)
+    centered = differences - column_means
+    subject_effect = centered.mean(axis=1)
+    residual = centered - subject_effect[:, None]
+    ms_rater = np.longdouble(0)
+    if not consistency:
+        rater_effect = (offsets - offsets[0]) + column_means
+        ms_rater = n * np.sum((rater_effect - rater_effect.mean()) ** 2) / (k - 1)
+    ms_subject = k * np.sum(subject_effect**2) / (n - 1)
+    ms_error = np.sum(residual**2) / ((n - 1) * (k - 1))
+    return ms_subject, ms_rater, ms_error, decimal_offsets
+
+
+def _icc_from_mean_squares(icc_type, n, k, ms_subject, ms_rater, ms_error, ci):
+    """Pingouin's McGraw-Wong formulas, expressed without ratios to MS error."""
+    from scipy.stats import f
+
+    subject_df = n - 1
+    error_df = subject_df * (k - 1)
+    average = icc_type.endswith(",k)")
+    if icc_type.startswith("ICC(A,"):
+        subject = n * ms_subject
+        error = n * ms_error
+        adjustment = (
+            ms_rater - ms_error if average else
+            k * ms_rater + (k * n - k - n) * ms_error
+        )
+        if ci:
+            # McGraw-Wong's effective degrees of freedom. Multiplying through
+            # by MS error and collecting terms also handles zero error.
+            rater_term = (ms_subject - ms_error) * ms_rater
+            error_term = (subject_df * ms_subject + ms_rater) * ms_error
+            ratio = np.hypot(np.sqrt(subject_df) * rater_term, error_term)
+            numerator = ms_subject * (ms_rater + subject_df * ms_error)
+            error_df = float(error_df * (numerator / ratio) ** 2) if ratio else np.nan
+    else:
+        subject = ms_subject
+        error = ms_error
+        if icc_type.startswith("ICC(1,"):
+            error_df = n * (k - 1)
+            error = (ms_rater + (n - 1) * ms_error) / n
+        adjustment = 0 if average else (k - 1) * error
+
+    def estimate(error_multiplier):
+        denominator = subject + error_multiplier * adjustment
+        if not np.isfinite(denominator) or denominator <= 0:
+            return np.nan
+        return float((subject - error_multiplier * error) / denominator)
+
+    icc = estimate(1)
+    if not ci:
+        return icc, np.nan, np.nan
+    if error == 0 and adjustment == 0:
+        return icc, icc, icc
+    lower_factor, upper_factor = f.ppf(0.975, [subject_df, error_df], [error_df, subject_df])
+    if not np.isfinite([lower_factor, upper_factor]).all():
+        return icc, np.nan, np.nan
+    return icc, estimate(lower_factor), estimate(1 / upper_factor)
+
+
+def _unrounded_pingouin_icc(pg, df, icc_type):
+    # Serialize RTpipeline callers so each call restores its option snapshot.
+    with _PINGOUIN_OPTIONS_LOCK:
+        previous_options = pg.options.copy()
+        try:
+            for key in previous_options:
+                if key.startswith(("round.row.", "round.column.", "round.cell.")):
+                    pg.options[key] = None
+            pg.options["round"] = None
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                table = pg.intraclass_corr(
+                    data=df, targets="subject", raters="rater", ratings="value", nan_policy="raise",
+                )
+        finally:
+            pg.options.clear()
+            pg.options.update(previous_options)
+    old_type = next(key for key, value in _ICC_TYPE_ALIASES.items() if value == icc_type)
+    row = table.loc[table["Type"].isin([icc_type, old_type])].iloc[0]
+    ci_column = "CI95%" if "CI95%" in row.index else "CI95"
+    return (float(row["ICC"]), *map(float, row[ci_column]))
 
 
 def compute_icc_pingouin(
@@ -4698,14 +4813,15 @@ def compute_icc_pingouin(
     icc_config: ICCConfig,
 ) -> Dict[str, float]:
     """
-    Compute ICC using Pingouin library.
+    Compute ICC and optional 95% limits using Pingouin's formulas.
 
     Args:
         df: DataFrame with columns ['subject', 'rater', 'value']
         icc_config: ICC configuration
 
     Returns:
-        Dictionary with keys: icc, icc_ci95_low, icc_ci95_high
+        The ICC, its limits and subject counts. Undefined results are NaN
+        with a logged reason. If ci is disabled, both limits are NaN.
     """
     import pingouin as pg
 
@@ -4747,68 +4863,71 @@ def compute_icc_pingouin(
     else:
         df_balanced = df
 
-    # Pingouin rounds confidence limits when formatting its result table.
-    # Serialize ICC calls here so each call restores its own option snapshot.
-    ci_options = {"round.column.CI95%": None, "round.column.CI95": None}
-    with _PINGOUIN_OPTIONS_LOCK:
-        previous_options = pg.options.copy()
-        pg.options.update(ci_options)
-        try:
-            icc_res = pg.intraclass_corr(
-                data=df_balanced,
-                targets="subject",
-                raters="rater",
-                ratings="value",
-                nan_policy="raise",
-            )
-        finally:
-            for key in ci_options.keys() - previous_options.keys():
-                pg.options.pop(key, None)
-            pg.options.update(previous_options)
-
     # Pingouin 0.6 renamed the historical ICC1/2/3 labels while retaining
     # the same Shrout-Fleiss/McGraw-Wong estimands.
-    type_aliases = {
-        "ICC1": "ICC(1,1)",
-        "ICC2": "ICC(A,1)",
-        "ICC3": "ICC(C,1)",
-        "ICC1k": "ICC(1,k)",
-        "ICC2k": "ICC(A,k)",
-        "ICC3k": "ICC(C,k)",
-    }
-    requested_types = [icc_config.icc_type]
-    if icc_config.icc_type in type_aliases:
-        requested_types.append(type_aliases[icc_config.icc_type])
-    filtered = icc_res.loc[icc_res["Type"].isin(requested_types)]
-    if filtered.empty:
+    icc_type = _ICC_TYPE_ALIASES.get(icc_config.icc_type, icc_config.icc_type)
+    if icc_type not in _ICC_TYPE_ALIASES.values():
         raise ValueError(
-            f"Requested ICC type {icc_config.icc_type!r} not found in Pingouin results: "
-            f"{list(icc_res['Type'])}"
+            f"Requested ICC type {icc_config.icc_type!r} not found in Pingouin results"
         )
-    row = filtered.iloc[0]
-
-    icc = float(row["ICC"])
-    # A negative F at perfect agreement can arise when subtraction in the
-    # ANOVA leaves a negative residual mean square. Cap the resulting overshoot.
-    perfect_agreement_roundoff = icc >= 1.0 and row["F"] < 0.0
-    result = {
-        "icc": 1.0 if perfect_agreement_roundoff else icc,
+    undefined = {
+        "icc": np.nan, "icc_ci95_low": np.nan, "icc_ci95_high": np.nan,
         "n_subjects_dropped": int(incomplete_subjects),
         "n_subjects_complete": int(complete_subjects),
     }
+    wide = df_balanced.pivot_table(index="subject", columns="rater", values="value", observed=True)
+    if wide.isna().any().any():
+        raise ValueError("Either missing values are present in data or data are unbalanced.")
+    ratings = wide.to_numpy(dtype=float)
+    n, k = ratings.shape
+    if n < 2 or k < 2:
+        logger.warning("ICC undefined: at least two subjects and two raters are required")
+        return undefined
+    if not np.isfinite(ratings).all():
+        logger.warning("ICC undefined: ratings must be finite")
+        return undefined
 
-    if icc_config.ci:
-        ci_column = "CI95%" if "CI95%" in row.index else "CI95"
-        low, high = map(float, row[ci_column])
-        if perfect_agreement_roundoff:
-            low, high = min(low, 1.0), min(high, 1.0)
-        result["icc_ci95_low"] = low
-        result["icc_ci95_high"] = high
+    if np.all(ratings == ratings[:, :1]):
+        if np.all(ratings[:, 0] == ratings[0, 0]):
+            logger.warning("ICC undefined: all ratings are constant")
+            return undefined
+        icc = 1.0
+        low = high = 1.0 if icc_config.ci else np.nan
     else:
-        result["icc_ci95_low"] = np.nan
-        result["icc_ci95_high"] = np.nan
+        ms_subject, ms_rater, ms_error, decimal_offsets = _icc_mean_squares(
+            ratings, consistency=icc_type.startswith("ICC(C,"),
+        )
+        # The formulas are scale-invariant. Normalize before products or
+        # ratios of mean squares.
+        scale = max(ms_subject, ms_rater, ms_error)
+        if not np.isfinite(scale) or scale == 0:
+            logger.warning("ICC undefined: mean squares are nonfinite or all zero")
+            return undefined
+        icc, low, high = _icc_from_mean_squares(
+            icc_type, n, k, ms_subject / scale, ms_rater / scale, ms_error / scale, icc_config.ci,
+        )
+        if not np.isfinite(icc) or icc > 1.0:
+            logger.warning("%s undefined: mean squares yield no finite ICC at or below 1", icc_type)
+            return undefined
+        if icc_config.ci and not (np.isfinite([low, high]).all() and low <= icc <= high <= 1.0):
+            logger.warning("%s undefined: the mean squares yield no finite interval containing the ICC",
+                           icc_type)
+            return undefined
 
-    return result
+        # Retain Pingouin's last-bit values on ordinary inputs when the stable
+        # calculation confirms the requested results to 1e-12.
+        if not decimal_offsets and 1e-100 <= np.max(np.abs(ratings)) <= 1e100:
+            pg_icc, pg_low, pg_high = _unrounded_pingouin_icc(pg, df_balanced, icc_type)
+            if not icc_config.ci and pg_icc <= 1.0 and abs(pg_icc - icc) <= 1e-12:
+                icc = pg_icc
+            elif icc_config.ci and (
+                np.isfinite([pg_low, pg_icc, pg_high]).all()
+                and pg_low <= pg_icc <= pg_high <= 1.0
+                and np.allclose([pg_icc, pg_low, pg_high], [icc, low, high], rtol=0, atol=1e-12)
+            ):
+                icc, low, high = pg_icc, pg_low, pg_high
+
+    return {**undefined, "icc": icc, "icc_ci95_low": low, "icc_ci95_high": high}
 
 
 def compute_cov(values: np.ndarray) -> float:
