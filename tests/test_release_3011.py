@@ -122,6 +122,13 @@ def test_equalized_planning_ct_exports_clinical_mask(tmp_path, dcm2niix, monkeyp
     with pytest.raises(ValueError, match="in-plane voxel centers"):
         rtstruct_mask_to_image(raw_mask, shifted, reference, conversion=conversion)
 
+    case_path = course.dirs.metadata / "case_metadata.json"
+    case = json.loads(case_path.read_text())
+    del case["course_contract"]["planning_ct"]["nifti_provenance"]["nifti_conversion"]
+    case_path.write_text(json.dumps(case))
+    with pytest.raises(ValueError, match="lacks verified conversion provenance"):
+        _validate_stage_specific_outcome(course_dir, stage_definition("segmentation"), "ok", [])
+
 
 def test_equalized_slice_tie_and_reference_flip(tmp_path, dcm2niix, monkeypatch):
     paths = write_ct_series(tmp_path / "dicom" / "CT", IRREGULAR_Z, signed=True)

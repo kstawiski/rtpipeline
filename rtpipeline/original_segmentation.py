@@ -214,7 +214,8 @@ def _require_current_sources(directory: Path, metadata: dict, provenance: dict) 
 
         mapping = metadata.get("geometry_mapping")
         distance = mapping.get("max_slice_normal_distance_mm") if isinstance(mapping, dict) else None
-        if (equalized_conversion(publication.get("nifti_conversion")) is None
+        conversion = publication.get("nifti_conversion")
+        if (equalized_conversion(conversion) is None or current.get("nifti_conversion") != conversion
                 or distance is None or type(distance) not in (int, float)
                 or not math.isfinite(distance) or distance < 0
                 or mapping.get("rule") != EQUALIZED_SLICE_RULE):
