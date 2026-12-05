@@ -32,6 +32,7 @@ from .course_contract import (
     load_course_contract,
 )
 from .layout import build_course_dirs
+from .nonuniform_ct_conversion import planning_ct_equalization
 from .modality_classifier import is_quantitative_image_class
 from importlib import resources as importlib_resources
 import yaml
@@ -614,6 +615,17 @@ def clear_image_cache() -> int:
         return count
 
 
+def _load_equalized_ct(nifti_path: Path, ct_dir: Path, series_uid: str | None) -> sitk.Image:
+    from .acquisition_scale import verify_ct_series_hu_units
+
+    image = sitk.ReadImage(str(nifti_path))
+    hu = verify_ct_series_hu_units(ct_dir, expected_series_uid=series_uid)
+    image.SetMetaData("rtpipeline_hu_verified", "1" if hu["hu_verified"] else "0")
+    image.SetMetaData("rtpipeline_hu_status", str(hu["status"]))
+    image.SetMetaData("rtpipeline_hu_detail", str(hu["detail"]))
+    return image
+
+
 def _resample_to_reference(img: sitk.Image, ref: sitk.Image, nn: bool = True) -> sitk.Image:
     if (img.GetSize() == ref.GetSize() and img.GetSpacing() == ref.GetSpacing() and img.GetDirection() == ref.GetDirection() and img.GetOrigin() == ref.GetOrigin()):
         return img
@@ -621,7 +633,7 @@ def _resample_to_reference(img: sitk.Image, ref: sitk.Image, nn: bool = True) ->
 
 
 def _mask_from_array_like(ct_img: sitk.Image, mask3d: np.ndarray, *, series_data=None,
-                          array_order: str = "yxz") -> sitk.Image:
+                          array_order: str = "yxz", conversion=None) -> sitk.Image:
     """Convert an explicitly ordered mask; DICOM masks require source geometry.
 
     With no DICOM geometry, the array is already on ``ct_img``'s grid. Never
@@ -630,7 +642,7 @@ def _mask_from_array_like(ct_img: sitk.Image, mask3d: np.ndarray, *, series_data
     if series_data is not None:
         from .rtstruct_geometry import rtstruct_mask_to_image
 
-        return rtstruct_mask_to_image(mask3d, series_data, ct_img)
+        return rtstruct_mask_to_image(mask3d, series_data, ct_img, conversion=conversion)
     if array_order not in {"yxz", "zyx"}:
         raise ValueError("Unknown mask array order")
     zyx = np.moveaxis(mask3d, -1, 0) if array_order == "yxz" else mask3d
@@ -1292,11 +1304,12 @@ def _rtstruct_masks(
     quantized_scope_rescue: bool = False,
     series_uid: Optional[str] = None,
     tolerate_unselected_ambiguity: bool = False,
+    equalized_reference=None,
 ) -> Dict[str, Optional[np.ndarray]]:
     """Convert RTSTRUCT ROIs to image-grid (y, x, z) boolean masks.
 
     Source DICOM voxel centers must map exactly to the loaded series image.
-    No interpolation or regularization of a nonuniform mask is allowed.
+    A proven equalized planning CT uses nearest source planes for binary masks.
 
     Required sources fail closed when an advertised ROI cannot be read or has a
     degenerate mask. For best-effort TotalSegmentator sources, the same failure
@@ -1805,10 +1818,12 @@ def _rtstruct_masks(
         series_data = getattr(reader, "series_data", None)
         if mask_bool is not None and series_data:
             try:
-                reference = _load_contracted_series_image(_load_series_image, dicom_series_path, series_uid)
+                reference, conversion = equalized_reference or (
+                    _load_contracted_series_image(_load_series_image, dicom_series_path, series_uid), None,
+                )
                 if reference is None:
                     raise ValueError("DICOM mask has no reference image")
-                image_mask = _mask_from_array_like(reference, mask_bool, series_data=series_data)
+                image_mask = _mask_from_array_like(reference, mask_bool, series_data=series_data, conversion=conversion)
                 mask_bool = np.moveaxis(sitk.GetArrayFromImage(image_mask), 0, -1).astype(bool)
             except Exception as exc:
                 _record_or_raise(name, f"ROI physical grid cannot be represented exactly: {exc}",
@@ -1925,8 +1940,10 @@ def radiomics_for_course(
 
     ct_files_present = contracted_ct_dir is not None
     contracted_ct_uid = str(contract.planning_ct.get("series_instance_uid") or "").strip() or None
+    equalized_nifti, conversion = planning_ct_equalization(contract)
     img = (
-        _load_contracted_series_image(_load_series_image, contracted_ct_dir, contracted_ct_uid)
+        _load_equalized_ct(equalized_nifti, contracted_ct_dir, contracted_ct_uid) if equalized_nifti
+        else _load_contracted_series_image(_load_series_image, contracted_ct_dir, contracted_ct_uid)
         if contracted_ct_dir is not None
         else None
     )
@@ -2389,6 +2406,7 @@ def radiomics_for_course(
                 requiredness_by_roi=requiredness_by_roi,
                 structural_inventory=source_inventory,
                 series_uid=contracted_ct_uid,
+                **({"equalized_reference": (img, conversion)} if conversion is not None else {}),
                 # A planner-authored structure set carries names the planner
                 # declared and never drew. Those are absent ROIs, not failed
                 # measurements, so they must not void the course. A generated
@@ -2677,7 +2695,7 @@ def radiomics_for_course(
                 mask_bool = np.asarray(mask).astype(bool)
                 series_data = getattr(rt, "series_data", None)
                 if series_data:
-                    image_mask = _mask_from_array_like(img, mask_bool, series_data=series_data)
+                    image_mask = _mask_from_array_like(img, mask_bool, series_data=series_data, conversion=conversion)
                     mask_bool = np.moveaxis(sitk.GetArrayFromImage(image_mask), 0, -1).astype(bool)
                 if not mask_bool.any():
                     if required_custom:

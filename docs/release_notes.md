@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 3.0.11
+
+- RTSTRUCT masks on a planning CT equalized by dcm2niix use the nearest acquired
+  mask plane. The export records the mapping rule and greatest slice-normal
+  distance.
+- A planning CT with one rescaled value throughout follows the existing
+  no-planning-CT workflow. Organize records the value and number of slices.
+
 ## 3.0.10 — 2026-12-01
 
 This is the first published release since 3.0.6. It includes the changes of 3.0.7,

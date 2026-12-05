@@ -192,8 +192,7 @@ def test_series_dcm2niix_converts_today_are_unchanged(tmp_path, dcm2niix, monkey
 
     assert published.read_bytes() == picked.read_bytes()
     sidecar = json.loads((nifti_dir / (published.name[:-7] + ".metadata.json")).read_text())
-    assert "nifti_conversion" not in sidecar
-    assert set(sidecar) == {
+    expected_keys = {
         "study_instance_uid",
         "series_instance_uid",
         "instances",
@@ -208,6 +207,13 @@ def test_series_dcm2niix_converts_today_are_unchanged(tmp_path, dcm2niix, monkey
         "nifti_generated_at",
         "nifti_geometry",
     }
+    if len(set(np.diff(z_positions))) > 1:
+        assert sidecar["nifti_conversion"] == {
+            "method": nonuniform.NATIVE_EQUALIZED_METHOD,
+            "published_volume": nonuniform.EQUALIZED_VOLUME,
+        }
+        expected_keys.add("nifti_conversion")
+    assert set(sidecar) == expected_keys
     assert not (nifti_dir / ".tmp_dcm2niix").exists()
 
 

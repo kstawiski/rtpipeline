@@ -3332,8 +3332,11 @@ def radiomics_for_course(
 
     # Load contracted CT image
     try:
-        from .radiomics import _load_contracted_series_image, _load_series_image
-        ct_image = _load_contracted_series_image(
+        from .nonuniform_ct_conversion import planning_ct_equalization
+        from .radiomics import _load_contracted_series_image, _load_equalized_ct, _load_series_image
+
+        equalized_nifti, conversion = planning_ct_equalization(contract)
+        ct_image = _load_equalized_ct(equalized_nifti, ct_dir, series_uid) if equalized_nifti else _load_contracted_series_image(
             _load_series_image, ct_dir, series_uid, use_cache=False
         )
         if ct_image is None:
@@ -3619,7 +3622,7 @@ def radiomics_for_course(
                     from .radiomics import _mask_from_array_like
                     physical_mask = _mask_from_array_like(
                         ct_image, np.asarray(mask).astype(bool),
-                        series_data=getattr(rtstruct, "series_data", None))
+                        series_data=getattr(rtstruct, "series_data", None), conversion=conversion)
                     mask_bool = np.moveaxis(sitk.GetArrayFromImage(physical_mask), 0, -1) > 0
                 except Exception as exc:
                     _record_preparation_failure(

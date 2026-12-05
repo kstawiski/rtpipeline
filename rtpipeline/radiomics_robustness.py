@@ -690,6 +690,7 @@ ROBUSTNESS_DISPOSITION_CODE_SOURCES = (
     "radiomics.py",
     "radiomics_rasterizer.py",
     "rtstruct_geometry.py",
+    "nonuniform_ct_conversion.py",
     "radiomics_parallel.py",
     "radiomics_ct_contract.py",
     "robustness_mcc.py",
@@ -943,10 +944,15 @@ def _voxel_roi_name(binding):
 
 
 def _planning_robustness_image(course_dir):
+    from .nonuniform_ct_conversion import planning_ct_equalization
+    from .radiomics import _load_contracted_series_image, _load_equalized_ct, _load_series_image
+
     contract = load_course_contract(Path(course_dir))
     if contract.planning_ct_dir is not None:
-        from .radiomics import _load_contracted_series_image, _load_series_image
         series_uid = str(contract.planning_ct.get("series_instance_uid") or "").strip() or None
+        equalized_nifti, _ = planning_ct_equalization(contract)
+        if equalized_nifti:
+            return _load_equalized_ct(equalized_nifti, contract.planning_ct_dir, series_uid)
         return _load_contracted_series_image(_load_series_image, contract.planning_ct_dir, series_uid)
     return sitk.ReadImage(str(contract.planning_ct_nifti))
 
@@ -1401,6 +1407,7 @@ def _validate_source_disposition_rows(
 def _compute_ct_source_binding(contract: Any) -> Optional[Dict[str, Any]]:
     """Bind the ordered files selected by the planning CT reader."""
     from .course_manifest import require_no_output_symlinks
+    from .nonuniform_ct_conversion import planning_ct_equalization
     from .radiomics import _dicom_series_content_sha256
 
     series_uid = str((getattr(contract, "planning_ct", None) or {}).get(
@@ -1416,13 +1423,18 @@ def _compute_ct_source_binding(contract: Any) -> Optional[Dict[str, Any]]:
             return None
         for filename in files:
             require_no_output_symlinks(Path(filename))
-        return {
+        binding = {
             "kind": "dicom_series",
             "series_uid": series_uid,
             "directory": str(Path(ct_dir).resolve()),
             "file_count": len(files),
             "files_sha256": _dicom_series_content_sha256(files),
         }
+        equalized_nifti, _ = planning_ct_equalization(contract)
+        if equalized_nifti:
+            require_no_output_symlinks(equalized_nifti)
+            binding["equalized_nifti_sha256"] = _file_sha256(equalized_nifti)
+        return binding
     ct_nifti = getattr(contract, "planning_ct_nifti", None)
     if ct_nifti is None:
         return None
@@ -6027,7 +6039,8 @@ def robustness_for_course(
     course_dirs = build_course_dirs(course_dir)
 
     # Load CT image
-    from .radiomics import _load_contracted_series_image, _load_series_image
+    from .nonuniform_ct_conversion import planning_ct_equalization
+    from .radiomics import _load_contracted_series_image, _load_equalized_ct, _load_series_image
     series_uid = str(
         contract.planning_ct.get("series_instance_uid") or ""
     ).strip()
@@ -6037,8 +6050,10 @@ def robustness_for_course(
         )
     ct_source_binding = _compute_ct_source_binding(contract)
     ct_dir = contract.planning_ct_dir
+    equalized_nifti, conversion = planning_ct_equalization(contract)
     ct_image = (
-        _load_contracted_series_image(_load_series_image, ct_dir, series_uid or None)
+        _load_equalized_ct(equalized_nifti, ct_dir, series_uid) if equalized_nifti
+        else _load_contracted_series_image(_load_series_image, ct_dir, series_uid or None)
         if ct_dir is not None
         else None
     )
@@ -6228,6 +6243,8 @@ def robustness_for_course(
         from .radiomics import RadiomicsCourseExtractionError
 
         try:
+            if conversion is not None:
+                kwargs["equalized_reference"] = (ct_image, conversion)
             return _rtstruct_masks(*args, **kwargs)
         except RadiomicsCourseExtractionError as exc:
             # Declarations refused alone did not stop the read; a failure

@@ -27,7 +27,10 @@ import numpy as np
 
 
 from .nifti_provenance import annotate as annotate_nifti_provenance, content_hash_matches
-from .nonuniform_ct_conversion import convert_nonuniform_unsigned_ct
+from .nonuniform_ct_conversion import (
+    EQUALIZED_VOLUME, NATIVE_EQUALIZED_METHOD, _is_equalized, convert_nonuniform_unsigned_ct,
+    planning_ct_equalization,
+)
 from .ct_series_hygiene import (
     CTSeriesHygieneError,
     METHOD as CT_HYGIENE_METHOD,
@@ -1182,6 +1185,10 @@ def _ensure_ct_nifti(
                             )
                         logger.error("CT conversion refused: %s", exc.reason_code)
                         return None
+            if conversion is None and _is_equalized(generated):
+                base_output = generated.name.rsplit("_Eq_", 1)[0]
+                if any(generated.with_name(base_output + ending).is_file() for ending in (".nii", ".nii.gz")):
+                    conversion = {"method": NATIVE_EQUALIZED_METHOD, "published_volume": EQUALIZED_VOLUME}
             # The sidecar digest commits this publication. If its later write
             # is interrupted, the old digest cannot authorize the new bytes;
             # the next request must regenerate them, for every conversion method.
@@ -1296,6 +1303,8 @@ def _ensure_model_rtstruct_from_masks(
     seg_dir: Path,
     base_name: str,
     model: str,
+    *,
+    equalized_nifti: Path | None = None,
 ) -> Optional[Path]:
     """Materialize a missing model RTSTRUCT from validated masks only."""
     target = seg_dir / f"{base_name}--{model}.dcm"
@@ -1325,7 +1334,7 @@ def _ensure_model_rtstruct_from_masks(
         return None
 
     try:
-        ct_img = _load_ct_image(ct_dir)
+        ct_img = sitk.ReadImage(str(equalized_nifti)) if equalized_nifti else _load_ct_image(ct_dir)
         if ct_img is None:
             return None
 
@@ -2614,6 +2623,8 @@ def segment_course(config: PipelineConfig, course_dir: Path, force: bool = False
         source_series_uid,
         source_ct_sop_hash,
     )
+    equalized_nifti, _ = planning_ct_equalization(contract)
+    rtstruct_kwargs = {"equalized_nifti": equalized_nifti} if equalized_nifti else {}
 
     tmp_parent = Path(config.segmentation_temp_root) if getattr(config, "segmentation_temp_root", None) else course_dir
     try:
@@ -2663,7 +2674,7 @@ def segment_course(config: PipelineConfig, course_dir: Path, force: bool = False
                     target = base_dir / f"{base_name}--{model}.dcm"
                     from .rtstruct_geometry import geometry_adapter_output_current
                     reusable = target.is_file() and geometry_adapter_output_current(target, ct_dir)
-                    derived_dicom = _ensure_model_rtstruct_from_masks(ct_dir, base_dir, base_name, model)
+                    derived_dicom = _ensure_model_rtstruct_from_masks(ct_dir, base_dir, base_name, model, **rtstruct_kwargs)
                     if derived_dicom is not None:
                         if model == "total":
                             results["dicom_seg"] = str(derived_dicom)
@@ -2788,6 +2799,7 @@ def segment_course(config: PipelineConfig, course_dir: Path, force: bool = False
                         base_dir,
                         base_name,
                         model,
+                        **rtstruct_kwargs,
                     )
                     if derived_dicom is not None:
                         model_entry["rtstruct"] = str(derived_dicom.relative_to(base_dir))
