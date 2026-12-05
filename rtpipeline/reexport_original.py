@@ -23,7 +23,8 @@ def reexport_original(*, rtstruct: Path, ct_series: Path, reference_nifti: Path,
     from rt_utils import RTStructBuilder
     from .course_contract import _ct_provenance, load_course_contract
     from .nifti_provenance import nifti_geometry
-    from .organize import _export_original_segmentation_from_paths, _strip_nifti_base
+    from .nonuniform_ct_conversion import planning_ct_equalization
+    from .organize import _bind_original_builder_to_planning_ct, _export_original_segmentation_from_paths, _strip_nifti_base
     from .original_segmentation import require_current_original_export
     from .rtstruct_geometry import rtstruct_roi_entries, rtstruct_mask_to_image
     from .rtstruct_identity import require_rtstruct_identity
@@ -67,11 +68,14 @@ def reexport_original(*, rtstruct: Path, ct_series: Path, reference_nifti: Path,
     builder = RTStructBuilder.create_from(str(ct_series), str(rtstruct))
     rtstruct_roi_entries(builder)
     reference = sitk.ReadImage(str(reference_nifti))
+    conversion = planning_ct_equalization(contract)[1] if contract is not None else None
+    if conversion is not None:
+        builder = _bind_original_builder_to_planning_ct(builder, ct_series, rtstruct, reference_nifti, contract_sidecar)
     shape = (int(builder.series_data[0].Rows), int(builder.series_data[0].Columns),
              len(builder.series_data))
     # Use the production physical mapping; reject interpolation, clipping or an
     # unrelated reference before touching an existing export.
-    rtstruct_mask_to_image(np.zeros(shape, dtype=bool), builder.series_data, reference)
+    rtstruct_mask_to_image(np.zeros(shape, dtype=bool), builder.series_data, reference, conversion=conversion)
     target = output_root / 'Segmentation_Original' / _strip_nifti_base(reference_nifti)
     # A contracted course binds the NIfTI provenance sidecar it validated, which
     # need not sit beside the NIfTI.

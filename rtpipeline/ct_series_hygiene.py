@@ -1340,6 +1340,11 @@ def convert_ct_series_hygiene(
             allow_equalized_slices=True,
             is_mixed_image_type=is_mixed_image_type,
         )
+        if "downstream_conversion" not in evidence:
+            from .nonuniform_ct_conversion import EQUALIZED_VOLUME, NATIVE_EQUALIZED_METHOD
+            evidence["downstream_conversion"] = {
+                "method": NATIVE_EQUALIZED_METHOD, "published_volume": EQUALIZED_VOLUME,
+            }
     if is_mixed_image_type:
         _verify_slice_by_slice_volume(files, generated)
     evidence["status"] = "converted"

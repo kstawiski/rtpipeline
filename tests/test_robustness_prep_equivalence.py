@@ -360,7 +360,8 @@ def runs(tmp_path_factory):
     base_root = _export_base(tmp_path / "base")
     work = tmp_path / "work"
     return {
-        "base": _run(base_root, work, inputs, config),
+        # Compare preparation and publication with the same inward contour geometry.
+        "base": _run(base_root, work, inputs, config, ROBUSTNESS_DRIVER_SYMMETRIC_EROSION="1"),
         "current": _run(ROOT, work, inputs, config),
         "current_other_budget": _run(ROOT, work, inputs, config, ROBUSTNESS_DRIVER_WORKERS="5",
                                      ROBUSTNESS_DRIVER_PREP_START="fork"),

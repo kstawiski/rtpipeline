@@ -731,6 +731,7 @@ _HISTORICAL_DISPOSITION_CODE_SOURCES_ADDED = frozenset({
     "durable_progress.py",
     "acquisition_scale.py",
     "ibsi_preprocessing.py",
+    "nonuniform_ct_conversion.py",
     "radiomics_params.yaml",
     "roi_class_map_v1.yaml",
 })

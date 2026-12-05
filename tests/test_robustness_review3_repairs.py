@@ -15,10 +15,12 @@ import SimpleITK as sitk
 import yaml
 
 from legacy_source import legacy_show, legacy_code_sources
+from robustness_performance_fixture import with_symmetric_erosion
 
 from rtpipeline import cli, radiomics_robustness as rr, robustness_completion as rc
 from rtpipeline.radiomics_ct_contract import classify_ct_roi, load_custom_structure_provenance
 from test_robustness_producer_equivalence import (
+    HISTORICAL_CERTIFICATE_RECEIVER,
     _layout, _produce, _custom_metadata, _canonical, main_producer, one_itk_thread,  # noqa: F401
 )
 from test_robustness_consumer_integration import _build_courses, _run_course
@@ -148,15 +150,14 @@ def test_new_3_robustness_digest_mismatch_with_older_configuration(tmp_path, mon
     os.utime(active, ns=(1_000_000_000, 1_000_000_000))
     config.custom_structures_config = active
     historical = _main_run(main_producer, course, config, monkeypatch)
-    current = rr._current_robustness_code_identity()
-    assert rr._compatible_main_measured_code(historical[1], current, course_dir=course, custom_structures_config=active)
+    assert rr._compatible_main_measured_code(historical[1], HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course, custom_structures_config=active)
     active.write_bytes(active.read_bytes() + b"\n# changed content\n")
     os.utime(active, ns=(1_000_000_000, 1_000_000_000))
     args = (course / "RS_custom.dcm", active, contract.authoritative_rtstruct_path, course / "RS_auto.dcm")
     assert active.stat().st_mtime_ns < args[0].stat().st_mtime_ns
     check = getattr(rr, "_is_robustness_rs_custom_stale", custom._is_rs_custom_stale)
     assert check(*args)
-    assert not rr._compatible_main_measured_code(historical[1], current, course_dir=course, custom_structures_config=active)
+    assert not rr._compatible_main_measured_code(historical[1], HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course, custom_structures_config=active)
     with pytest.raises((ValueError, RuntimeError, rc.RobustnessCompletionError)):
         _active_admit(course, active)
     with pytest.raises((ValueError, RuntimeError), match="RS_custom.*stale"):
@@ -205,10 +206,16 @@ def test_new_4_certificate_unreadable_benign_model(tmp_path, monkeypatch, main_p
     (course / "Segmentation_CustomModels/M/colon.nii.gz").write_bytes(b"unreadable synthetic mask")
     before = _main_run(main_producer, course, config, monkeypatch)
     assert rr._compatible_main_measured_code(
-        before[1], rr._current_robustness_code_identity(), course_dir=course,
+        before[1], HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course,
     )
-    with pytest.raises(ValueError, match="planning CT source"):
-        _active_admit(course, None)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(rr, "_current_robustness_code_identity", lambda: HISTORICAL_CERTIFICATE_RECEIVER)
+        with pytest.raises(ValueError, match="planning CT source"):
+            _active_admit(course, None)
+    # Hold the inward contour operator fixed for the exact inventory regression.
+    main, _ = main_producer
+    monkeypatch.setattr(main, "randomize_contour", with_symmetric_erosion(main.randomize_contour))
+    before = _main_run(main_producer, course, config, monkeypatch)
     after = _produce(rr, rc, course, config)
     pd.testing.assert_frame_equal(_canonical(before)[0], _canonical(after)[0], check_exact=True)
     assert after[1]["tolerated_source_failures"]
@@ -353,9 +360,11 @@ def test_new_7_positive_custom_certificate_real_staleness(tmp_path, monkeypatch,
     monkeypatch.setattr(radiomics_rasterizer, "require_radiomics_rasterizer", real_runtime_guard)
     monkeypatch.setattr(auto_rtstruct, "_derived_rtstruct_dependencies_are_current", real_auto_currency)
     kwargs = {"custom_structures_config": config.custom_structures_config} if "custom_structures_config" in inspect.signature(rr._compatible_main_measured_code).parameters else {}
-    assert rr._compatible_main_measured_code(result[1], rr._current_robustness_code_identity(), course_dir=course, **kwargs)
-    with pytest.raises(ValueError, match="planning CT source"):
-        _active_admit(course, config.custom_structures_config)
+    assert rr._compatible_main_measured_code(result[1], HISTORICAL_CERTIFICATE_RECEIVER, course_dir=course, **kwargs)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(rr, "_current_robustness_code_identity", lambda: HISTORICAL_CERTIFICATE_RECEIVER)
+        with pytest.raises(ValueError, match="planning CT source"):
+            _active_admit(course, config.custom_structures_config)
 
     # The same artifact is refused by the complete archived 4ad1c53 reader.
     from types import ModuleType

@@ -75,7 +75,7 @@ def synthetic(root, *, records_per_course=3, ct_slices=2, ct_size=8, roi_names=(
                 image.BitsAllocated = image.BitsStored = 16
                 image.HighBit = 15
                 image.PixelRepresentation = 0
-                image.PixelData = b'\0' * (2 * ct_size * ct_size)
+                image.PixelData = b'\x01\0' + b'\0' * (2 * (ct_size * ct_size - 1))
                 image.save_as(folder / f'ct{index}.dcm', enforce_file_format=True)
                 ref = pydicom.Dataset()
                 ref.ReferencedSOPClassUID = image.SOPClassUID

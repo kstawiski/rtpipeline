@@ -649,6 +649,16 @@ def input_closure_sha256(
                     _course_input_path(root, dicom_dir, "planning_ct.dicom_dir"),
                 )
             )
+        from .nonuniform_ct_conversion import equalized_conversion
+
+        provenance = planning_ct.get("nifti_provenance") or {}
+        if isinstance(provenance, Mapping) and equalized_conversion(provenance.get("nifti_conversion")) is not None:
+            artifacts.extend((
+                ("planning_ct_equalized_nifti", _course_input_path(root, planning_ct.get("nifti_path"),
+                                                                  "planning_ct.nifti_path")),
+                ("planning_ct_equalization", _course_input_path(root, provenance.get("sidecar_path"),
+                                                                 "planning_ct.nifti_provenance.sidecar_path")),
+            ))
         authoritative = contract.get("authoritative_rtstruct")
         if authoritative is not None:
             if not isinstance(authoritative, Mapping):

@@ -175,6 +175,7 @@ class CourseOutput:
     dose_spatial_mapping_validated: bool = False
     dose_qc: dict[str, object] = field(default_factory=dict)
     course_contract: dict[str, object] = field(default_factory=dict)
+    planning_ct_exclusion: dict[str, Any] | None = None
 
 
 class OrganizeDiscoveryError(RuntimeError):
@@ -848,6 +849,7 @@ def _hydrate_existing_course(
         delivery_plan_details=[dict(item) for item in data.get("delivery_plan_details", contract_per_plan)],
         delivery_warnings=[str(item) for item in delivery_warnings],
         unresolved_record_plan_uids=unresolved_record_plan_uids,
+        planning_ct_exclusion=contract.planning_ct.get("exclusion"),
         planning_ct_status=planning_ct_status,
         planning_ct_referenced_series_uids=planning_ct_referenced_series_uids,
         planning_ct_series_uid=planning_ct_series_uid,
@@ -4456,7 +4458,13 @@ def _original_masks_reusable(
             return False, f"recorded {key} does not match the current input"
     if not isinstance(manifest, dict):
         return False, "the existing manifest is not an object"
+    from .nonuniform_ct_conversion import equalized_conversion
+    from .rtstruct_geometry import EQUALIZED_SLICE_MAPPING
+
+    equalized = equalized_conversion(provenance["source_nifti_conversion"]) is not None
     if manifest.get("geometry_status") == "MASK_GRID_NOT_EQUIVALENT":
+        if equalized:
+            return False, "retry grid rejection on the published equalized CT"
         from .original_segmentation import require_current_original_export
         try:
             require_current_original_export(target_root)
@@ -4464,7 +4472,8 @@ def _original_masks_reusable(
             return False, str(exc)
         return True, "unchanged inputs retain the grid rejection record"
     from .original_segmentation import ORIGINAL_SEGMENTATION_SCHEMAS
-    if manifest.get("schema") not in ORIGINAL_SEGMENTATION_SCHEMAS or manifest.get("geometry_status") != "exact_physical_mapping":
+    expected_geometry = EQUALIZED_SLICE_MAPPING if equalized else "exact_physical_mapping"
+    if manifest.get("schema") not in ORIGINAL_SEGMENTATION_SCHEMAS or manifest.get("geometry_status") != expected_geometry:
         return False, "original export lacks verified physical geometry"
     structures = manifest.get("structures")
     if not isinstance(structures, list) or not structures:
@@ -4566,7 +4575,11 @@ def _export_original_segmentation_from_paths(
         logger.warning("Failed to load RTSTRUCT for segmentation export (%s): %s", rs_path, exc)
         return None
 
-    from .rtstruct_geometry import rtstruct_roi_entries
+    from .nonuniform_ct_conversion import equalized_conversion
+    from .rtstruct_geometry import EQUALIZED_SLICE_MAPPING, rtstruct_mask_to_image, rtstruct_roi_entries
+
+    conversion = provenance["source_nifti_conversion"]
+    equalized = equalized_conversion(conversion) is not None
     if hasattr(getattr(builder, "ds", None), "StructureSetROISequence"):
         roi_entries = rtstruct_roi_entries(builder)
     else:
@@ -4622,13 +4635,22 @@ def _export_original_segmentation_from_paths(
         if not np.any(mask_bool):
             record_skip(roi_number, roi_name, "ROI_MASK_EMPTY")
             continue
-        from .rtstruct_geometry import rtstruct_mask_to_image
-
         try:
-            sitk_mask = rtstruct_mask_to_image(mask_bool, builder.series_data, ct_img)
+            if equalized:
+                mapping = {}
+                sitk_mask = rtstruct_mask_to_image(
+                    mask_bool, builder.series_data, ct_img, conversion=conversion, geometry_mapping=mapping,
+                )
+                if not np.any(sitk.GetArrayViewFromImage(sitk_mask)):
+                    record_skip(roi_number, roi_name, "ROI_MASK_EMPTY_AFTER_EQUALIZATION")
+                    continue
+                manifest.update(geometry_status=EQUALIZED_SLICE_MAPPING, geometry_mapping=mapping)
+            else:
+                sitk_mask = rtstruct_mask_to_image(mask_bool, builder.series_data, ct_img)
         except (ValueError, AttributeError) as exc:
             for exported in target_root.glob("*.nii*"):
                 exported.unlink()
+            manifest.pop("geometry_mapping", None)
             manifest.update(geometry_status="MASK_GRID_NOT_EQUIVALENT", structures=[], detail=str(exc))
             manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             (target_root / _ORIGINAL_SEGMENTATION_PROVENANCE).write_text(
@@ -5565,7 +5587,7 @@ def select_course_ct_series(
     return None, "none"
 
 
-def _clear_course_ct_outputs(course_dirs) -> None:
+def _clear_course_ct_outputs(course_dirs, *, confirmed_constant=False) -> None:
     """Remove per-course CT-derived outputs (CT DICOM, CT NIfTI, auto-OAR TotalSegmentator).
 
     Called when NO planning CT is selected for a course (fail-closed unresolved reference, or
@@ -5575,12 +5597,12 @@ def _clear_course_ct_outputs(course_dirs) -> None:
     NIfTI, and masks as valid. ``copy_ct_series`` already purges ``DICOM/CT`` on the success
     path, so this only matters for the no-CT branch.
     """
-    force = os.environ.get(
+    force = confirmed_constant or os.environ.get(
         "RTPIPELINE_ALLOW_DESTRUCTIVE_CT_CLEAR", ""
     ).strip().lower() in ("1", "true", "yes")
     for d in (
         getattr(course_dirs, "dicom_ct", None),
-        getattr(course_dirs, "nifti", None),
+        None if confirmed_constant else getattr(course_dirs, "nifti", None),
         getattr(course_dirs, "segmentation_totalseg", None),
     ):
         if d is None:
@@ -5596,6 +5618,83 @@ def _clear_course_ct_outputs(course_dirs) -> None:
             _clear_dir(p)
         except Exception as exc:
             logger.warning("Failed to clear stale per-course CT output %s: %s", d, exc)
+        if confirmed_constant and p.is_dir() and any(p.iterdir()):
+            raise OSError(f"Could not clear planning CT outputs for the constant reference: {p}")
+
+
+def _remove_planning_ct_niftis(course: CourseOutput) -> None:
+    """Remove publications owned by the planning series from the shared NIfTI directory."""
+    nifti_dir = course.dirs.nifti
+    if nifti_dir.is_symlink():
+        raise OSError(f"Could not clear planning CT outputs through a symlink: {nifti_dir}")
+    stems = set()
+    if course.primary_nifti is not None:
+        stems.add(_strip_nifti_base(course.primary_nifti))
+    for sidecar in nifti_dir.glob("*.metadata.json"):
+        try:
+            metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            continue
+        if isinstance(metadata, dict) and metadata.get("series_instance_uid") == course.planning_ct_series_uid:
+            stems.add(sidecar.name.removesuffix(".metadata.json"))
+    for stem in sorted(stems):
+        for suffix in (".nii", ".nii.gz", ".metadata.json"):
+            (nifti_dir / (stem + suffix)).unlink(missing_ok=True)
+
+
+def _exclude_constant_planning_ct(course: CourseOutput) -> None:
+    """Check each acquired voxel on the selected stack before it can supply a mask."""
+    from pydicom.pixels import apply_modality_lut, iter_pixels
+
+    kept = set(course.planning_ct_conversion.get("kept_sop_instance_uids") or ())
+    seen = set()
+    value = None
+    slice_count = 0
+    try:
+        for path in sorted(course.dirs.dicom_ct.iterdir()):
+            if not path.is_file() or path.suffix == ".age":
+                continue
+            dataset = pydicom.dcmread(path)
+            if str(dataset.SeriesInstanceUID) != course.planning_ct_series_uid:
+                return
+            uid = str(dataset.SOPInstanceUID)
+            if kept and uid not in kept:
+                continue
+            if uid in seen:
+                return
+            seen.add(uid)
+            shared = getattr(dataset, "SharedFunctionalGroupsSequence", ())
+            shared_transform = getattr(shared[0], "PixelValueTransformationSequence", ()) if shared else ()
+            per_frame = getattr(dataset, "PerFrameFunctionalGroupsSequence", ())
+            for index, pixels in enumerate(iter_pixels(dataset)):
+                transforms = getattr(per_frame[index], "PixelValueTransformationSequence", ()) if per_frame else ()
+                transform = transforms or shared_transform
+                modality = apply_modality_lut(pixels, transform[0] if transform else dataset)
+                first = float(modality.flat[0])
+                if not np.isfinite(first) or (value is not None and first != value) or not np.all(modality == first):
+                    return
+                value = first
+                slice_count += 1
+    except (OSError, AttributeError, IndexError, TypeError, ValueError, RuntimeError, pydicom.errors.InvalidDicomError) as exc:
+        logger.debug("Could not establish constant planning CT pixels for %s: %s", course.dirs.root, exc)
+        return
+    if value is None or (kept and seen != kept):
+        return
+
+    from .original_segmentation import original_export_entries, quarantine_original_export
+
+    reason = "PLANNING_IMAGE_WITHOUT_ANATOMY"
+    _remove_planning_ct_niftis(course)
+    _clear_course_ct_outputs(course.dirs, confirmed_constant=True)
+    for entry in original_export_entries(course.dirs.segmentation_original):
+        quarantine_original_export(entry, reason)
+    course.planning_ct_exclusion = {
+        "reason_code": reason, "constant_value": value, "slice_count": slice_count,
+    }
+    course.primary_nifti = None
+    course.planning_ct_series_uid = None
+    course.planning_ct_status = "none"
+    logger.info("%s: planning CT for %s has %d slices with value %s", reason, course.dirs.root, slice_count, value)
 
 
 
@@ -5632,7 +5731,8 @@ def _organized_artifacts(course_dir):
 
 _ORGANIZE_PROGRESS_CODE = ("organize.py", "organize_scale.py", "ct.py", "segmentation.py", "course_contract.py",
     "dicom_copy.py", "metadata.py", "rt_details.py", "prescription.py", "clinical_prescription.py",
-    "ct_series_hygiene.py", "nifti_provenance.py")
+    "ct_series_hygiene.py", "nifti_provenance.py", "nonuniform_ct_conversion.py",
+    "original_segmentation.py", "rtstruct_geometry.py")
 
 
 def validate_organized_course_progress(course_dir, *, verify_environment=True):
@@ -6114,6 +6214,8 @@ def organize_and_merge(
         if result is not None:
             item = course_progress[result.dirs.root].phase
             if item.load() is None:
+                if result.planning_ct_series_uid is not None and result.planning_ct_status != "ct_only":
+                    _exclude_constant_planning_ct(result)
                 full = course_progress[result.dirs.root]
                 if inventory(map(Path, full.source_paths)) != full.source_manifest:
                     raise OrganizeDiscoveryError("Source bytes changed during course materialization")
@@ -7406,6 +7508,7 @@ def organize_and_merge(
             organize_entries.append({"patient": co.patient_id, "course": co.course_id,
                 "course_key": co.course_key, "path": str(patient_dir), "status": STATUS_VALIDATED,
                 **({"planning_ct_conversion": conversion["nifti_conversion"]} if "nifti_conversion" in conversion else {}),
+                **({"planning_ct_exclusion": co.planning_ct_exclusion} if co.planning_ct_exclusion else {}),
                 "reason": None, "quarantine_path": None})
             continue
         try:
@@ -8352,6 +8455,7 @@ def organize_and_merge(
                     "series_instance_uid": str(co.planning_ct_series_uid or ""),
                     "referenced_series_uids": co.planning_ct_referenced_series_uids,
                     "nifti_provenance": nifti_provenance,
+                    **({"exclusion": co.planning_ct_exclusion} if co.planning_ct_exclusion else {}),
                     **({"conversion_failure": co.planning_ct_conversion}
                        if co.planning_ct_conversion.get("status") == "refused" else {}),
                     "dicom_dir": (
@@ -8861,6 +8965,7 @@ def organize_and_merge(
                 "status": STATUS_VALIDATED,
                 **({"planning_ct_conversion": nifti_provenance["nifti_conversion"]}
                    if nifti_provenance and "nifti_conversion" in nifti_provenance else {}),
+                **({"planning_ct_exclusion": co.planning_ct_exclusion} if co.planning_ct_exclusion else {}),
                 "reason": None,
                 "quarantine_path": None,
             }

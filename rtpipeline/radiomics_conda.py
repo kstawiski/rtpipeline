@@ -51,6 +51,7 @@ from .roi_requiredness import (
     NONVOLUMETRIC_CODES,
     REASON_CODES,
     Requiredness,
+    ROI_MASK_EMPTY_AFTER_EQUALIZATION,
     TAXONOMY_CODES,
     assess_custom_applicability,
     indeterminate_custom_roi_fails_course,
@@ -3332,8 +3333,11 @@ def radiomics_for_course(
 
     # Load contracted CT image
     try:
-        from .radiomics import _load_contracted_series_image, _load_series_image
-        ct_image = _load_contracted_series_image(
+        from .nonuniform_ct_conversion import planning_ct_equalization
+        from .radiomics import _load_contracted_series_image, _load_equalized_ct, _load_series_image
+
+        equalized_nifti, conversion = planning_ct_equalization(contract)
+        ct_image = _load_equalized_ct(equalized_nifti, ct_dir, series_uid) if equalized_nifti else _load_contracted_series_image(
             _load_series_image, ct_dir, series_uid, use_cache=False
         )
         if ct_image is None:
@@ -3619,7 +3623,7 @@ def radiomics_for_course(
                     from .radiomics import _mask_from_array_like
                     physical_mask = _mask_from_array_like(
                         ct_image, np.asarray(mask).astype(bool),
-                        series_data=getattr(rtstruct, "series_data", None))
+                        series_data=getattr(rtstruct, "series_data", None), conversion=conversion)
                     mask_bool = np.moveaxis(sitk.GetArrayFromImage(physical_mask), 0, -1) > 0
                 except Exception as exc:
                     _record_preparation_failure(
@@ -3629,11 +3633,16 @@ def radiomics_for_course(
                     )
                     continue
                 if not mask_bool.any():
+                    emptied_by_equalization = conversion is not None and np.asarray(mask).any()
+                    reason_code = ROI_MASK_EMPTY_AFTER_EQUALIZATION if emptied_by_equalization else None
+                    suffix = f" after equalization [{reason_code}]" if reason_code else ""
                     _record_preparation_failure(
                         roi_name,
                         f"Expected ROI {roi_name!r} in {segmentation_source} {rs_file} "
-                        "produced an empty mask",
+                        f"produced an empty mask{suffix}",
                         failure_kind="degenerate_mask",
+                        reason_code=reason_code,
+                        metadata={"roi_structural_code": reason_code} if reason_code else None,
                     )
                     continue
 

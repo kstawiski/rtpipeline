@@ -7,7 +7,9 @@ import SimpleITK as sitk
 
 from rtpipeline import radiomics_robustness as rr
 from rtpipeline import radiomics_parallel as rp
-from robustness_performance_fixture import baseline, synthetic, assert_image, task_context
+from robustness_performance_fixture import (
+    assert_image, baseline, synthetic, task_context, with_symmetric_erosion,
+)
 
 
 @pytest.fixture(scope='module')
@@ -26,6 +28,8 @@ def test_all_81_conditions_and_task_files(old, tmp_path, name, monkeypatch):
     shape = (200, 512, 512) if os.environ.get("RTPIPELINE_PERFORMANCE_FULL_SIZE") == "1" else (48, 80, 80)
     image, masks = synthetic(shape)
     config = rr.PerturbationConfig()
+    monkeypatch.setitem(old.generate_ntcv_perturbations.__globals__, "randomize_contour",
+                        with_symmetric_erosion(old.randomize_contour))
     expected_masks, expected_images = old.generate_ntcv_perturbations(masks[name], image, config, name)
     noise_cache = {}
     actual_masks, actual_images = rr.generate_ntcv_perturbations(masks[name], image, config, name, _noise_cache=noise_cache)
@@ -183,6 +187,7 @@ def test_randomized_masks_at_realistic_indices(old, seed):
     mask = sitk.GetImageFromArray(a); mask.SetSpacing((0.98, 0.98, 3.))
     for tau in (-0.15, 0.15, 1.0):
         assert_image(rr.volume_adapt_mask(mask, tau), old.volume_adapt_mask(mask, tau))
+    reference = with_symmetric_erosion(old.randomize_contour)
     for offset in (0.1, 2.0, 9.0):
         assert_image(rr.randomize_contour(mask, offset, np.random.default_rng(seed)),
-                     old.randomize_contour(mask, offset, np.random.default_rng(seed)))
+                     reference(mask, offset, np.random.default_rng(seed)))

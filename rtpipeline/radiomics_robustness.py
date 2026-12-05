@@ -45,6 +45,7 @@ import time
 from dataclasses import asdict, dataclass, field, is_dataclass
 from multiprocessing import TimeoutError as MPTimeoutError
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple
 
 import numpy as np
@@ -690,6 +691,7 @@ ROBUSTNESS_DISPOSITION_CODE_SOURCES = (
     "radiomics.py",
     "radiomics_rasterizer.py",
     "rtstruct_geometry.py",
+    "nonuniform_ct_conversion.py",
     "radiomics_parallel.py",
     "radiomics_ct_contract.py",
     "robustness_mcc.py",
@@ -943,10 +945,15 @@ def _voxel_roi_name(binding):
 
 
 def _planning_robustness_image(course_dir):
+    from .nonuniform_ct_conversion import planning_ct_equalization
+    from .radiomics import _load_contracted_series_image, _load_equalized_ct, _load_series_image
+
     contract = load_course_contract(Path(course_dir))
     if contract.planning_ct_dir is not None:
-        from .radiomics import _load_contracted_series_image, _load_series_image
         series_uid = str(contract.planning_ct.get("series_instance_uid") or "").strip() or None
+        equalized_nifti, _ = planning_ct_equalization(contract)
+        if equalized_nifti:
+            return _load_equalized_ct(equalized_nifti, contract.planning_ct_dir, series_uid)
         return _load_contracted_series_image(_load_series_image, contract.planning_ct_dir, series_uid)
     return sitk.ReadImage(str(contract.planning_ct_nifti))
 
@@ -960,6 +967,8 @@ def _compatible_main_measured_code(
     This preserves original code attribution. Admission separately requires
     current measurement input bindings.
     """
+    from .nonuniform_ct_conversion import planning_ct_equalization
+
     try:
         certificate = json.loads((Path(__file__).parent / "robustness_main_compatibility.json").read_text())
     except (OSError, ValueError):
@@ -980,6 +989,9 @@ def _compatible_main_measured_code(
         # Main did not bind RTSTRUCT sources on NIfTI CT, or voxel sources on
         # fallback courses. Neither class can inherit this exception.
         if contract.planning_ct_dir is None:
+            return False
+        _, conversion = planning_ct_equalization(contract)
+        if conversion is not None:
             return False
         ct_dir = Path(contract.planning_ct_dir)
         if (not str(contract.planning_ct.get("series_instance_uid") or "").strip()
@@ -1401,6 +1413,7 @@ def _validate_source_disposition_rows(
 def _compute_ct_source_binding(contract: Any) -> Optional[Dict[str, Any]]:
     """Bind the ordered files selected by the planning CT reader."""
     from .course_manifest import require_no_output_symlinks
+    from .nonuniform_ct_conversion import planning_ct_equalization
     from .radiomics import _dicom_series_content_sha256
 
     series_uid = str((getattr(contract, "planning_ct", None) or {}).get(
@@ -1416,13 +1429,18 @@ def _compute_ct_source_binding(contract: Any) -> Optional[Dict[str, Any]]:
             return None
         for filename in files:
             require_no_output_symlinks(Path(filename))
-        return {
+        binding = {
             "kind": "dicom_series",
             "series_uid": series_uid,
             "directory": str(Path(ct_dir).resolve()),
             "file_count": len(files),
             "files_sha256": _dicom_series_content_sha256(files),
         }
+        equalized_nifti, _ = planning_ct_equalization(contract)
+        if equalized_nifti:
+            require_no_output_symlinks(equalized_nifti)
+            binding["equalized_nifti_sha256"] = _file_sha256(equalized_nifti)
+        return binding
     ct_nifti = getattr(contract, "planning_ct_nifti", None)
     if ct_nifti is None:
         return None
@@ -2957,13 +2975,15 @@ def randomize_contour(
     rng: Optional[np.random.Generator] = None,
 ) -> sitk.Image:
     """
-    Apply a reproducible random physical-space boundary offset.
+    Apply a reproducible random voxel-centre erosion or dilation.
 
-    A signed distance map avoids the anisotropic-voxel error caused by forcing
-    a one-voxel kernel in every dimension. Each realization randomly chooses an
-    inward or outward displacement between 50% and 100% of the configured
-    maximum. Raises ``GeometricNotExtractable`` (``contour_outside_image``) if
-    an outward realization extends beyond the image boundary.
+    Each realization randomly chooses a direction and a radius between 50%
+    and 100% of the configured maximum. Erosion keeps foreground voxels whose
+    centres are farther than the radius from every background voxel centre in
+    the image. Dilation includes voxels whose centres are within the radius
+    of a foreground voxel centre. Both use Euclidean distance in physical
+    space. Raises ``GeometricNotExtractable`` (``contour_outside_image``) if
+    dilation reaches a voxel centre beyond the image boundary.
 
     Args:
         mask: Binary SimpleITK image
@@ -2999,16 +3019,19 @@ def randomize_contour(
         region = tuple(slice(None) for _ in array.shape)
         distance_mask = mask
     binary = sitk.Cast(distance_mask > 0, sitk.sitkUInt8)
+    magnitude_mm = float(rng.uniform(0.5 * randomization_mm, randomization_mm))
+    inward = rng.random() < 0.5
     signed_distance = sitk.SignedMaurerDistanceMap(
         binary,
         insideIsPositive=True,
         squaredDistance=False,
         useImageSpacing=True,
+        backgroundValue=int(inward),
     )
-    magnitude_mm = float(rng.uniform(0.5 * randomization_mm, randomization_mm))
-    inward = rng.random() < 0.5
     if inward:
-        result = signed_distance > magnitude_mm
+        # With background voxels as the Maurer object, its exterior (the
+        # original foreground) has negative distance to the nearest background.
+        result = signed_distance < -magnitude_mm
     else:
         if has_fg:
             # An outward offset clips the image boundary iff a 1-voxel halo
@@ -4667,19 +4690,138 @@ def _extract_features_for_masks_uncached(
 # Robustness Metrics Computation
 # ============================================================================
 
+_PINGOUIN_OPTIONS_LOCK = Lock()
+_ICC_TYPE_ALIASES = {
+    "ICC1": "ICC(1,1)",
+    "ICC2": "ICC(A,1)",
+    "ICC3": "ICC(C,1)",
+    "ICC1k": "ICC(1,k)",
+    "ICC2k": "ICC(A,k)",
+    "ICC3k": "ICC(C,k)",
+}
+
+
+def _icc_mean_squares(ratings: np.ndarray, consistency: bool):
+    offsets = ratings[0].astype(np.longdouble)
+    differences = ratings.astype(np.longdouble) - offsets
+    span = np.max(np.abs(differences), axis=0)
+    # Subtract in decimal when the float spacing at a rater offset is material
+    # and the round-trip values lie on a much coarser decimal grid.
+    offset_precision = np.abs(offsets) * np.finfo(ratings.dtype).eps
+    at_risk = np.flatnonzero((span > 0) & (offset_precision > 1e-9 * span))
+    decimal_offsets = False
+    if at_risk.size:
+        from decimal import Context, Decimal
+
+        decimal_context = Context(prec=34)
+        for column in at_risk:
+            values = [Decimal(str(value)) for value in ratings[:, column]]
+            decimal_step = 10.0 ** min(value.as_tuple().exponent for value in values)
+            if decimal_step <= 16 * offset_precision[column]:
+                continue
+            origin = values[0]
+            differences[:, column] = [
+                str(decimal_context.subtract(value, origin)) for value in values
+            ]
+            decimal_offsets = True
+
+    n, k = ratings.shape
+    column_means = differences.mean(axis=0)
+    centered = differences - column_means
+    subject_effect = centered.mean(axis=1)
+    residual = centered - subject_effect[:, None]
+    ms_rater = np.longdouble(0)
+    if not consistency:
+        rater_effect = (offsets - offsets[0]) + column_means
+        ms_rater = n * np.sum((rater_effect - rater_effect.mean()) ** 2) / (k - 1)
+    ms_subject = k * np.sum(subject_effect**2) / (n - 1)
+    ms_error = np.sum(residual**2) / ((n - 1) * (k - 1))
+    return ms_subject, ms_rater, ms_error, decimal_offsets
+
+
+def _icc_from_mean_squares(icc_type, n, k, ms_subject, ms_rater, ms_error, ci):
+    """Pingouin's McGraw-Wong formulas, expressed without ratios to MS error."""
+    from scipy.stats import f
+
+    subject_df = n - 1
+    error_df = subject_df * (k - 1)
+    average = icc_type.endswith(",k)")
+    if icc_type.startswith("ICC(A,"):
+        subject = n * ms_subject
+        error = n * ms_error
+        adjustment = (
+            ms_rater - ms_error if average else
+            k * ms_rater + (k * n - k - n) * ms_error
+        )
+        if ci:
+            # McGraw-Wong's effective degrees of freedom. Multiplying through
+            # by MS error and collecting terms also handles zero error.
+            rater_term = (ms_subject - ms_error) * ms_rater
+            error_term = (subject_df * ms_subject + ms_rater) * ms_error
+            ratio = np.hypot(np.sqrt(subject_df) * rater_term, error_term)
+            numerator = ms_subject * (ms_rater + subject_df * ms_error)
+            error_df = float(error_df * (numerator / ratio) ** 2) if ratio else np.nan
+    else:
+        subject = ms_subject
+        error = ms_error
+        if icc_type.startswith("ICC(1,"):
+            error_df = n * (k - 1)
+            error = (ms_rater + (n - 1) * ms_error) / n
+        adjustment = 0 if average else (k - 1) * error
+
+    def estimate(error_multiplier):
+        denominator = subject + error_multiplier * adjustment
+        if not np.isfinite(denominator) or denominator <= 0:
+            return np.nan
+        return float((subject - error_multiplier * error) / denominator)
+
+    icc = estimate(1)
+    if not ci:
+        return icc, np.nan, np.nan
+    if error == 0 and adjustment == 0:
+        return icc, icc, icc
+    lower_factor, upper_factor = f.ppf(0.975, [subject_df, error_df], [error_df, subject_df])
+    if not np.isfinite([lower_factor, upper_factor]).all():
+        return icc, np.nan, np.nan
+    return icc, estimate(lower_factor), estimate(1 / upper_factor)
+
+
+def _unrounded_pingouin_icc(pg, df, icc_type):
+    # Serialize RTpipeline callers so each call restores its option snapshot.
+    with _PINGOUIN_OPTIONS_LOCK:
+        previous_options = pg.options.copy()
+        try:
+            for key in previous_options:
+                if key.startswith(("round.row.", "round.column.", "round.cell.")):
+                    pg.options[key] = None
+            pg.options["round"] = None
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                table = pg.intraclass_corr(
+                    data=df, targets="subject", raters="rater", ratings="value", nan_policy="raise",
+                )
+        finally:
+            pg.options.clear()
+            pg.options.update(previous_options)
+    old_type = next(key for key, value in _ICC_TYPE_ALIASES.items() if value == icc_type)
+    row = table.loc[table["Type"].isin([icc_type, old_type])].iloc[0]
+    ci_column = "CI95%" if "CI95%" in row.index else "CI95"
+    return (float(row["ICC"]), *map(float, row[ci_column]))
+
+
 def compute_icc_pingouin(
     df: pd.DataFrame,
     icc_config: ICCConfig,
 ) -> Dict[str, float]:
     """
-    Compute ICC using Pingouin library.
+    Compute ICC and optional 95% limits using Pingouin's formulas.
 
     Args:
         df: DataFrame with columns ['subject', 'rater', 'value']
         icc_config: ICC configuration
 
     Returns:
-        Dictionary with keys: icc, icc_ci95_low, icc_ci95_high
+        The ICC, its limits and subject counts. Undefined results are NaN
+        with a logged reason. If ci is disabled, both limits are NaN.
     """
     import pingouin as pg
 
@@ -4721,51 +4863,71 @@ def compute_icc_pingouin(
     else:
         df_balanced = df
 
-    icc_res = pg.intraclass_corr(
-        data=df_balanced,
-        targets="subject",
-        raters="rater",
-        ratings="value",
-        nan_policy="raise"  # Fail loudly if data is still unbalanced
-    )
-
     # Pingouin 0.6 renamed the historical ICC1/2/3 labels while retaining
     # the same Shrout-Fleiss/McGraw-Wong estimands.
-    type_aliases = {
-        "ICC1": "ICC(1,1)",
-        "ICC2": "ICC(A,1)",
-        "ICC3": "ICC(C,1)",
-        "ICC1k": "ICC(1,k)",
-        "ICC2k": "ICC(A,k)",
-        "ICC3k": "ICC(C,k)",
-    }
-    requested_types = [icc_config.icc_type]
-    if icc_config.icc_type in type_aliases:
-        requested_types.append(type_aliases[icc_config.icc_type])
-    filtered = icc_res.loc[icc_res["Type"].isin(requested_types)]
-    if filtered.empty:
+    icc_type = _ICC_TYPE_ALIASES.get(icc_config.icc_type, icc_config.icc_type)
+    if icc_type not in _ICC_TYPE_ALIASES.values():
         raise ValueError(
-            f"Requested ICC type {icc_config.icc_type!r} not found in Pingouin results: "
-            f"{list(icc_res['Type'])}"
+            f"Requested ICC type {icc_config.icc_type!r} not found in Pingouin results"
         )
-    row = filtered.iloc[0]
-
-    result = {
-        "icc": float(row["ICC"]),
+    undefined = {
+        "icc": np.nan, "icc_ci95_low": np.nan, "icc_ci95_high": np.nan,
         "n_subjects_dropped": int(incomplete_subjects),
         "n_subjects_complete": int(complete_subjects),
     }
+    wide = df_balanced.pivot_table(index="subject", columns="rater", values="value", observed=True)
+    if wide.isna().any().any():
+        raise ValueError("Either missing values are present in data or data are unbalanced.")
+    ratings = wide.to_numpy(dtype=float)
+    n, k = ratings.shape
+    if n < 2 or k < 2:
+        logger.warning("ICC undefined: at least two subjects and two raters are required")
+        return undefined
+    if not np.isfinite(ratings).all():
+        logger.warning("ICC undefined: ratings must be finite")
+        return undefined
 
-    if icc_config.ci:
-        ci_column = "CI95%" if "CI95%" in row.index else "CI95"
-        ci = row[ci_column]
-        result["icc_ci95_low"] = float(ci[0])
-        result["icc_ci95_high"] = float(ci[1])
+    if np.all(ratings == ratings[:, :1]):
+        if np.all(ratings[:, 0] == ratings[0, 0]):
+            logger.warning("ICC undefined: all ratings are constant")
+            return undefined
+        icc = 1.0
+        low = high = 1.0 if icc_config.ci else np.nan
     else:
-        result["icc_ci95_low"] = np.nan
-        result["icc_ci95_high"] = np.nan
+        ms_subject, ms_rater, ms_error, decimal_offsets = _icc_mean_squares(
+            ratings, consistency=icc_type.startswith("ICC(C,"),
+        )
+        # The formulas are scale-invariant. Normalize before products or
+        # ratios of mean squares.
+        scale = max(ms_subject, ms_rater, ms_error)
+        if not np.isfinite(scale) or scale == 0:
+            logger.warning("ICC undefined: mean squares are nonfinite or all zero")
+            return undefined
+        icc, low, high = _icc_from_mean_squares(
+            icc_type, n, k, ms_subject / scale, ms_rater / scale, ms_error / scale, icc_config.ci,
+        )
+        if not np.isfinite(icc) or icc > 1.0:
+            logger.warning("%s undefined: mean squares yield no finite ICC at or below 1", icc_type)
+            return undefined
+        if icc_config.ci and not (np.isfinite([low, high]).all() and low <= icc <= high <= 1.0):
+            logger.warning("%s undefined: the mean squares yield no finite interval containing the ICC",
+                           icc_type)
+            return undefined
 
-    return result
+        # Retain Pingouin's last-bit values on ordinary inputs when the stable
+        # calculation confirms the requested results to 1e-12.
+        if not decimal_offsets and 1e-100 <= np.max(np.abs(ratings)) <= 1e100:
+            pg_icc, pg_low, pg_high = _unrounded_pingouin_icc(pg, df_balanced, icc_type)
+            if not icc_config.ci and pg_icc <= 1.0 and abs(pg_icc - icc) <= 1e-12:
+                icc = pg_icc
+            elif icc_config.ci and (
+                np.isfinite([pg_low, pg_icc, pg_high]).all()
+                and pg_low <= pg_icc <= pg_high <= 1.0
+                and np.allclose([pg_icc, pg_low, pg_high], [icc, low, high], rtol=0, atol=1e-12)
+            ):
+                icc, low, high = pg_icc, pg_low, pg_high
+
+    return {**undefined, "icc": icc, "icc_ci95_low": low, "icc_ci95_high": high}
 
 
 def compute_cov(values: np.ndarray) -> float:
@@ -6027,7 +6189,8 @@ def robustness_for_course(
     course_dirs = build_course_dirs(course_dir)
 
     # Load CT image
-    from .radiomics import _load_contracted_series_image, _load_series_image
+    from .nonuniform_ct_conversion import planning_ct_equalization
+    from .radiomics import _load_contracted_series_image, _load_equalized_ct, _load_series_image
     series_uid = str(
         contract.planning_ct.get("series_instance_uid") or ""
     ).strip()
@@ -6037,8 +6200,10 @@ def robustness_for_course(
         )
     ct_source_binding = _compute_ct_source_binding(contract)
     ct_dir = contract.planning_ct_dir
+    equalized_nifti, conversion = planning_ct_equalization(contract)
     ct_image = (
-        _load_contracted_series_image(_load_series_image, ct_dir, series_uid or None)
+        _load_equalized_ct(equalized_nifti, ct_dir, series_uid) if equalized_nifti
+        else _load_contracted_series_image(_load_series_image, ct_dir, series_uid or None)
         if ct_dir is not None
         else None
     )
@@ -6228,6 +6393,8 @@ def robustness_for_course(
         from .radiomics import RadiomicsCourseExtractionError
 
         try:
+            if conversion is not None:
+                kwargs["equalized_reference"] = (ct_image, conversion)
             return _rtstruct_masks(*args, **kwargs)
         except RadiomicsCourseExtractionError as exc:
             # Declarations refused alone did not stop the read; a failure

@@ -74,6 +74,7 @@ DVH_MEASUREMENT_CODE_SOURCES = (
     "prescription.py",
     "rt_details.py",
     "rtstruct_geometry.py",
+    "nonuniform_ct_conversion.py",
     "rtstruct_identity.py",
     "utils.py",
 )
@@ -3291,33 +3292,45 @@ def _compute_nifti_based_dvh(
     if ct_dir is None:
         return results
 
-    # --- Load CT with deduplication ---
-    reader = sitk.ImageSeriesReader()
-    series_ids = reader.GetGDCMSeriesIDs(str(ct_dir))
-    if not series_ids:
-        return results
-    dicom_files = list(reader.GetGDCMSeriesFileNames(str(ct_dir), series_ids[0]))
+    from .nonuniform_ct_conversion import planning_ct_equalization
 
-    try:
-        seen_z: Dict[float, str] = {}
-        for fpath in dicom_files:
-            ds = pydicom.dcmread(fpath, stop_before_pixels=True)
-            z = float(ds.ImagePositionPatient[2])
-            if z not in seen_z:
-                seen_z[z] = fpath
-        deduped = [seen_z[z] for z in sorted(seen_z.keys())]
-        if len(deduped) < len(dicom_files):
-            logger.info("NIfTI DVH: CT dedup %d -> %d slices", len(dicom_files), len(deduped))
-        dicom_files = deduped
-    except Exception:
-        pass
+    equalized_nifti, _ = planning_ct_equalization(contract)
+    if equalized_nifti:
+        try:
+            ct_image = sitk.ReadImage(str(equalized_nifti))
+        except (OSError, RuntimeError) as exc:
+            logger.warning("NIfTI DVH: Failed to load CT: %s", exc)
+            return results
+        ct_files = [equalized_nifti, contract.course_dir / contract.planning_ct["nifti_provenance"]["sidecar_path"]]
+    else:
+        # --- Load CT with deduplication ---
+        reader = sitk.ImageSeriesReader()
+        series_ids = reader.GetGDCMSeriesIDs(str(ct_dir))
+        if not series_ids:
+            return results
+        dicom_files = list(reader.GetGDCMSeriesFileNames(str(ct_dir), series_ids[0]))
 
-    reader.SetFileNames(dicom_files)
-    try:
-        ct_image = reader.Execute()
-    except Exception as exc:
-        logger.warning("NIfTI DVH: Failed to load CT: %s", exc)
-        return results
+        try:
+            seen_z: Dict[float, str] = {}
+            for fpath in dicom_files:
+                ds = pydicom.dcmread(fpath, stop_before_pixels=True)
+                z = float(ds.ImagePositionPatient[2])
+                if z not in seen_z:
+                    seen_z[z] = fpath
+            deduped = [seen_z[z] for z in sorted(seen_z.keys())]
+            if len(deduped) < len(dicom_files):
+                logger.info("NIfTI DVH: CT dedup %d -> %d slices", len(dicom_files), len(deduped))
+            dicom_files = deduped
+        except Exception:
+            pass
+
+        reader.SetFileNames(dicom_files)
+        try:
+            ct_image = reader.Execute()
+        except Exception as exc:
+            logger.warning("NIfTI DVH: Failed to load CT: %s", exc)
+            return results
+        ct_files = dicom_files
 
     ct_spacing = ct_image.GetSpacing()  # (x, y, z) mm
 
@@ -3451,7 +3464,7 @@ def _compute_nifti_based_dvh(
                     source_path = publish_derived_mask(
                         derived_mask_output_dir or course_dir / "metadata" / "dvh_derived_masks",
                         name, full_mask, ct_image, component_sha256, custom_structures_config,
-                        definitions, processor.structure_outcomes, dicom_files,
+                        definitions, processor.structure_outcomes, ct_files,
                         component_sha256=component_sha256,
                     )
                     del full_mask

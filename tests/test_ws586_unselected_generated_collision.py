@@ -32,8 +32,8 @@ TARGET = cylinder(SHAPE, (15, 15, 6), (7, 6, 3))          # the mask _layout giv
 BOWEL = cylinder(SHAPE, (7, 7, 6), (3, 3, 2))             # clinician's bowel bag, not a target
 DERIVED_BOWEL = cylinder(SHAPE, (8, 7, 6), (3, 3, 2))     # pipeline-derived bowel bag, not a target
 MEASURED = ["segmentation_source", "roi_original_name", "perturbation_id", "extraction_arm", "feature_name", "value"]
-# Measured values of the no-collision reference course under 2f6f06b (972 rows).
-REFERENCE_SHA256 = "d4ddf1e5c87ffffad7e1be53e9fdf0b0fb876c28d3b6bcfe5118a4be0f4f3a4c"
+# No-collision reference values with symmetric inward erosion (972 rows).
+REFERENCE_SHA256 = "b69b35e8109cb2680f0bc7bd69aa552909c2b553435bb77a58292d34d5870792"
 OUTPUT = "radiomics_robustness_ct.parquet"
 
 
@@ -104,7 +104,7 @@ def _release_refusal_guard(course, exc):
 
 
 def test_no_collision_reference_measures_targets(tmp_path, monkeypatch):
-    """No-collision invariance: the reference course measures the same values under any repair."""
+    """The no-collision control measures the pinned synthetic reference."""
     course, config = _course(tmp_path, monkeypatch)
     frame, sidecar, _, _ = _produce(rr, rc, course, config, rob_config=_config())
     assert sidecar["measurement_outcome"] == "measured"

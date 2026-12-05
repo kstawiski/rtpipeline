@@ -1,6 +1,7 @@
 """Content and physical-space contract for clinical mask exports."""
 import hashlib
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 import uuid
@@ -144,7 +145,7 @@ def require_current_original_mask(path: Path) -> None:
         return
     try:
         metadata = _load_manifest(path.parent)
-        if metadata.get("geometry_status") != "exact_physical_mapping":
+        if not _accepted_geometry(metadata):
             raise ValueError(str(metadata.get("geometry_status") or "physical-space export required"))
         if metadata.get("schema") not in ORIGINAL_SEGMENTATION_SCHEMAS:
             raise ValueError("physical-space export required")
@@ -206,6 +207,19 @@ def _require_current_sources(directory: Path, metadata: dict, provenance: dict) 
     ):
         if provenance.get(export_key) != publication.get(source_key):
             raise ValueError("source CT publication or selection changed")
+    from .rtstruct_geometry import EQUALIZED_SLICE_MAPPING, EQUALIZED_SLICE_RULE
+
+    if metadata.get("geometry_status") == EQUALIZED_SLICE_MAPPING:
+        from .nonuniform_ct_conversion import equalized_conversion
+
+        mapping = metadata.get("geometry_mapping")
+        distance = mapping.get("max_slice_normal_distance_mm") if isinstance(mapping, dict) else None
+        conversion = publication.get("nifti_conversion")
+        if (equalized_conversion(conversion) is None or current.get("nifti_conversion") != conversion
+                or distance is None or type(distance) not in (int, float)
+                or not math.isfinite(distance) or distance < 0
+                or mapping.get("rule") != EQUALIZED_SLICE_RULE):
+            raise ValueError("equalized slice mapping lacks verified conversion provenance or mapping evidence")
     if hashlib.sha256(source_nifti.read_bytes()).hexdigest() != expected["source_nifti_sha256"]:
         raise ValueError("source NIfTI content changed")
     _validate_roi_identity(metadata, source_rs)
@@ -245,7 +259,7 @@ def require_current_original_export(directory: Path) -> None:
                 raise ValueError("export contains no masks or current rejection record")
             _require_current_sources(directory, metadata, provenance)
             return
-        if geometry_status != "exact_physical_mapping":
+        if not _accepted_geometry(metadata):
             raise ValueError(
                 str(geometry_status or "export contains no masks or current rejection record")
             )
@@ -266,6 +280,12 @@ def require_current_original_export(directory: Path) -> None:
             _validate_mask_content(mask_path, entry)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError(f"Original segmentation is stale: {exc}") from exc
+
+
+def _accepted_geometry(metadata: dict) -> bool:
+    from .rtstruct_geometry import EQUALIZED_SLICE_MAPPING
+
+    return metadata.get("geometry_status") in ("exact_physical_mapping", EQUALIZED_SLICE_MAPPING)
 
 
 def original_export_entries(root: Path) -> list[Path]:
