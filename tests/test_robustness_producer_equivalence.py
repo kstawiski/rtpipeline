@@ -20,6 +20,11 @@ from roi_identity_source_pins import assert_source_bytes
 
 from rtpipeline import radiomics as rm, radiomics_robustness as rr
 from rtpipeline import robustness_completion as rc
+from rtpipeline.nonuniform_ct_conversion import (
+    CONVERSION_METHOD,
+    EQUALIZED_VOLUME,
+    NATIVE_EQUALIZED_METHOD,
+)
 from rtpipeline.radiomics_ct_contract import CT_EXTRACTION_ARMS
 from robustness_prep_fixture import cylinder, write_ct, write_rtstruct
 
@@ -363,6 +368,23 @@ def test_certificate_rederives_sources(tmp_path, monkeypatch, main_producer, bro
         (course / "RS_custom.dcm").write_bytes(b"malformed synthetic DICOM")
     with pytest.raises((ValueError, rc.RobustnessCompletionError), match="different code|source evidence is stale"):
         rr.admit_robustness_cohort_course(course, patient_id="P1", course_id="C1", rob_config=rr.RobustnessConfig(enabled=True))
+
+
+@pytest.mark.parametrize("method", [CONVERSION_METHOD, NATIVE_EQUALIZED_METHOD])
+def test_certificate_refuses_equalized_planning_ct(tmp_path, monkeypatch, main_producer, method):
+    course, config, contract, _ = _layout(tmp_path, monkeypatch)
+    main, completion = main_producer
+    for name in ("load_course_contract", "_load_main_ct_identity_catalog", "extract_features_for_masks"):
+        monkeypatch.setattr(main, name, getattr(rr, name))
+    _, payload, _, _ = _produce(main, completion, course, config)
+    current = rr._current_robustness_code_identity()
+    contract.planning_ct_nifti = course / "ct.nii.gz"
+    assert rr._compatible_main_measured_code(payload, current, course_dir=course)
+
+    contract.planning_ct["nifti_provenance"] = {
+        "nifti_conversion": {"method": method, "published_volume": EQUALIZED_VOLUME},
+    }
+    assert not rr._compatible_main_measured_code(payload, current, course_dir=course)
 
 
 def test_nifti_ct_main_receipt_requires_recompute(tmp_path, monkeypatch, main_producer):

@@ -966,6 +966,8 @@ def _compatible_main_measured_code(
     This preserves original code attribution. Admission separately requires
     current measurement input bindings.
     """
+    from .nonuniform_ct_conversion import planning_ct_equalization
+
     try:
         certificate = json.loads((Path(__file__).parent / "robustness_main_compatibility.json").read_text())
     except (OSError, ValueError):
@@ -986,6 +988,9 @@ def _compatible_main_measured_code(
         # Main did not bind RTSTRUCT sources on NIfTI CT, or voxel sources on
         # fallback courses. Neither class can inherit this exception.
         if contract.planning_ct_dir is None:
+            return False
+        _, conversion = planning_ct_equalization(contract)
+        if conversion is not None:
             return False
         ct_dir = Path(contract.planning_ct_dir)
         if (not str(contract.planning_ct.get("series_instance_uid") or "").strip()
