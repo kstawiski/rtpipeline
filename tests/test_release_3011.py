@@ -33,11 +33,14 @@ from test_radiomics_not_applicable import (
 )
 
 IRREGULAR_Z = [0., 3., 6., 8.4, 11.4, 14.4, 17.4, 19.8, 22.8, 25.8, 28.8, 31.8]
-UNMAPPED_LAST_SLICE_Z = [*uniform_z_positions(9, step=3.0), 26.4, 28.8, 31.8]
+# The equalized planes bracketing 14 mm are at 13.444 and 14.667 mm,
+# which map to the source slices at 13 and 15 mm.
+UNMAPPED_SLICE_Z = [0., 3., 6., 9., 12., 13., 14., 15., 18., 21., 24., 27., 30., 33.]
+UNMAPPED_ROI_SLICE_INDEX = UNMAPPED_SLICE_Z.index(14.)
 EMPTY_AFTER_EQUALIZATION = "ROI_MASK_EMPTY_AFTER_EQUALIZATION"
 
 
-def _write_struct(path, ct_paths, *, last_slice_only=False):
+def _write_struct(path, ct_paths, *, roi_slice_index=None):
     headers = [pydicom.dcmread(item, stop_before_pixels=True) for item in ct_paths]
     first = headers[0]
     make_struct(path, generate_uid(), patient_id=first.PatientID,
@@ -54,21 +57,22 @@ def _write_struct(path, ct_paths, *, last_slice_only=False):
     structure.ReferencedFrameOfReferenceSequence[0].RTReferencedStudySequence[0].RTReferencedSeriesSequence = Sequence([series])
     structure.save_as(path, enforce_file_format=True)
     clinical_roi(path, ct_paths, pattern=None)
-    if last_slice_only:
+    if roi_slice_index is not None:
         structure = pydicom.dcmread(path)
         roi = structure.ROIContourSequence[0]
         contour = roi.ContourSequence[0]
+        image = headers[roi_slice_index]
         points = list(contour.ContourData)
-        points[2::3] = [float(headers[-1].ImagePositionPatient[2])] * contour.NumberOfContourPoints
+        points[2::3] = [float(image.ImagePositionPatient[2])] * contour.NumberOfContourPoints
         contour.ContourData = points
-        contour.ContourImageSequence[0].ReferencedSOPInstanceUID = headers[-1].SOPInstanceUID
+        contour.ContourImageSequence[0].ReferencedSOPInstanceUID = image.SOPInstanceUID
         roi.ContourSequence = Sequence([contour])
         structure.save_as(path, enforce_file_format=True)
 
 
-def _organize(tmp_path, dcm2niix, monkeypatch, paths, *, last_slice_only=False):
+def _organize(tmp_path, dcm2niix, monkeypatch, paths, *, roi_slice_index=None):
     config = _config(tmp_path, dcm2niix)
-    _write_struct(config.dicom_root / "struct.dcm", paths, last_slice_only=last_slice_only)
+    _write_struct(config.dicom_root / "struct.dcm", paths, roi_slice_index=roi_slice_index)
     config.max_workers_override = 1
     monkeypatch.setenv("RTPIPELINE_INDEX_PROCESSES", "1")
     monkeypatch.setenv("RTPIPELINE_MASK_PROCESSES", "1")
@@ -105,15 +109,17 @@ def test_custom_model_radiomics_uses_equalized_planning_ct(
 
 
 @pytest.fixture
-def unmapped_last_slice_course(tmp_path, dcm2niix, monkeypatch, rasterizer_guard_stub):
-    paths = write_ct_series(tmp_path / "dicom" / "CT", UNMAPPED_LAST_SLICE_Z, signed=True)
-    config, course = _organize(tmp_path, dcm2niix, monkeypatch, paths, last_slice_only=True)
+def unmapped_slice_course(tmp_path, dcm2niix, monkeypatch, rasterizer_guard_stub):
+    paths = write_ct_series(tmp_path / "dicom" / "CT", UNMAPPED_SLICE_Z, signed=True)
+    config, course = _organize(
+        tmp_path, dcm2niix, monkeypatch, paths, roi_slice_index=UNMAPPED_ROI_SLICE_INDEX,
+    )
     monkeypatch.setattr(radiomics, "_extractor", lambda *_: _FakeExtractor())
     return config, course, paths
 
 
-def test_equalized_rtstruct_reader_rejects_mask_on_unmapped_last_slice(unmapped_last_slice_course):
-    _, course, _ = unmapped_last_slice_course
+def test_equalized_rtstruct_reader_rejects_mask_on_unmapped_slice(unmapped_slice_course):
+    _, course, _ = unmapped_slice_course
     contract = load_course_contract(course.dirs.root)
     reference = sitk.ReadImage(str(contract.planning_ct_nifti))
     conversion = contract.planning_ct["nifti_provenance"]["nifti_conversion"]
@@ -166,8 +172,8 @@ def _assert_equalization_rows(course, name):
 
 
 @pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
-def test_sequential_radiomics_equalization_reason(unmapped_last_slice_course, required):
-    config, course, _ = unmapped_last_slice_course
+def test_sequential_radiomics_equalization_reason(unmapped_slice_course, required):
+    config, course, _ = unmapped_slice_course
     _set_roi_requiredness(config, required)
     if required:
         with pytest.raises(radiomics.RadiomicsCourseExtractionError, match=EMPTY_AFTER_EQUALIZATION):
@@ -181,8 +187,8 @@ def test_sequential_radiomics_equalization_reason(unmapped_last_slice_course, re
 
 
 @pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
-def test_parallel_radiomics_equalization_reason(unmapped_last_slice_course, monkeypatch, required):
-    config, course, _ = unmapped_last_slice_course
+def test_parallel_radiomics_equalization_reason(unmapped_slice_course, monkeypatch, required):
+    config, course, _ = unmapped_slice_course
     _set_roi_requiredness(config, required)
     # Use the real worker initializer and extraction function with a local executor.
     monkeypatch.setattr(
@@ -203,8 +209,8 @@ def test_parallel_radiomics_equalization_reason(unmapped_last_slice_course, monk
 
 
 @pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
-def test_conda_radiomics_equalization_reason(unmapped_last_slice_course, monkeypatch, required):
-    config, course, _ = unmapped_last_slice_course
+def test_conda_radiomics_equalization_reason(unmapped_slice_course, monkeypatch, required):
+    config, course, _ = unmapped_slice_course
     _set_roi_requiredness(config, required)
     # Precomputed preparation failures should publish without extracting features.
     monkeypatch.setattr(radiomics_conda, "check_radiomics_env", lambda **_: True)
@@ -218,10 +224,10 @@ def test_conda_radiomics_equalization_reason(unmapped_last_slice_course, monkeyp
 
 
 @pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
-def test_sequential_rs_custom_equalization_reason(unmapped_last_slice_course, monkeypatch, required):
-    config, course, paths = unmapped_last_slice_course
+def test_sequential_rs_custom_equalization_reason(unmapped_slice_course, monkeypatch, required):
+    config, course, paths = unmapped_slice_course
     rtstruct = course.dirs.root / "RS_custom.dcm"
-    _write_struct(rtstruct, paths, last_slice_only=True)
+    _write_struct(rtstruct, paths, roi_slice_index=UNMAPPED_ROI_SLICE_INDEX)
     structure = pydicom.dcmread(rtstruct)
     structure.StructureSetROISequence[0].ROIName = "Bladder"
     structure.save_as(rtstruct, enforce_file_format=True)

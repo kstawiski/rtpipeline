@@ -312,7 +312,10 @@ def nonhygiene_cache(tmp, prior_method):
         )
     out = ordinary_request()
     assert out
-    expected_method = None if prior_method == 'native' else 'dcm2niix_signed_staging_equalized'
+    # The native path now records provenance for the equalized volume it already produced.
+    expected_method = (
+        'dcm2niix_native_equalized' if prior_method == 'native' else 'dcm2niix_signed_staging_equalized'
+    )
     assert sidecar(out).get('nifti_conversion', {}).get('method') == expected_method
     return rs, out, ordinary_request
 
